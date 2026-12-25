@@ -174,7 +174,10 @@ the equity features from 5.2.
   RAM. Grow buckets only if the memory allows.
 - Parallelism: one traverser thread per core, lock-free updates on
   sharded tables (regret updates tolerate races in practice).
-- Budget: about 1–2 days on 8–16 cores for a usable blueprint.
+- Budget: planned as 1–2 days on 8–16 cores for a usable blueprint. The
+  range-based solver (`pokerbot/blueprint/mccfr/README.md`), which updates
+  both players' whole ranges per sampled board instead of one hand, brought
+  this down to minutes on 4 cores.
 - Output: an averaged strategy exported to a compact file the play and
   search components can load, plus a checkpoint every hour.
 
@@ -312,9 +315,10 @@ Runs continuously from the first week and gates every adoption decision.
 | 8–10 | Real-time search | Search agent beats the blueprint it is built on; per-decision time within budget. |
 | 10–12 | Hardening and long runs | Multi-day runs with no regressions, approximate best response numbers on the release candidate, written results. |
 
-Wall-clock training expectations on the 4070 Ti: the tabular blueprint is
-a 1–2 day CPU job; a neural blueprint run is 3–7 days of GPU time; the
-search needs no training. A full cycle from empty repo to a search-enabled
+Wall-clock training expectations: the tabular blueprint takes about an hour
+on a desktop CPU (originally planned as 1–2 days); a neural blueprint run is
+3–7 days of GPU time on the 4070 Ti and optional; the search needs no
+training. A full cycle from empty repo to a search-enabled
 bot is roughly three months of part-time work, with the first playable
 bot at the end of week four.
 

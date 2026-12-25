@@ -1,5 +1,5 @@
 # Postflop card buckets for the Phase 1 blueprint (DESIGN.md 5.3):
-# 1000 / 1000 / 1000 buckets. Runs on the CPU; no GPU needed.
+# 500 / 500 / 500 buckets. Runs on the CPU; no GPU needed.
 #
 #   python scripts/build_buckets.py --config configs/buckets_hunl.yaml
 #   python scripts/build_buckets.py --config configs/buckets_hunl.yaml --streets flop
@@ -8,8 +8,13 @@
 #
 # Every class is computed exactly (all runouts) by the Rust engine, which
 # ranks all hands of a board together: 38 seconds for all three streets on 4
-# cores. The rest is k-means in torch. The whole build takes 2.5 minutes on the
-# 4-core development container.
+# cores. The rest is k-means in torch. The whole build takes 1.5 minutes on the
+# 4-core development container (2.5 minutes with 1,000 buckets).
+#
+# How many buckets? The more training time, the more buckets pay off. On the
+# 4-core container 200 beat 500 by 76 mbb/hand after 3 minutes of training and
+# by 13 (+- 8) after 12 minutes. 500 is meant for an hour on a desktop; for a
+# run over night on many cores try 1000 (and change mccfr_hunl.yaml to match).
 #
 # Memory: ~3 GB of host RAM. Disk: ~280 MB of tables.
 
@@ -23,21 +28,21 @@ buckets:
 
   streets:
     flop:
-      buckets: 1000
+      buckets: 500
       bins: 10
       runouts: 0             # all 1,081 (turn, river) runouts, exact equity each
-      sample: 500000         # fit centres on 500k of the 1.29M classes, then assign all
+      sample: 250000         # fit centres on 250k of the 1.29M classes, then assign all
       iters: 30
       fit_chunk: 131072
     turn:
-      buckets: 1000
+      buckets: 500
       bins: 10
       runouts: 0             # all 46 river cards, exact equity each
-      sample: 500000         # of 13.96M classes
+      sample: 250000         # of 13.96M classes
       iters: 30
       fit_chunk: 131072
     river:
-      buckets: 1000
-      sample: 1000000        # of 123M classes (1-D k-means on equity)
+      buckets: 500
+      sample: 250000         # of 123M classes (1-D k-means on equity)
       iters: 50
       fit_chunk: 131072

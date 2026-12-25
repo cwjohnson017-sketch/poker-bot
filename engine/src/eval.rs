@@ -43,8 +43,17 @@ pub const STRAIGHT_FLUSH: u32 = 8;
 pub const CATEGORY_SHIFT: u32 = 20;
 
 /// Names of the hand categories, indexed by category.
-pub const CATEGORY_NAMES: [&str; 9] =
-    ["high card", "pair", "two pair", "trips", "straight", "flush", "full house", "quads", "straight flush"];
+pub const CATEGORY_NAMES: [&str; 9] = [
+    "high card",
+    "pair",
+    "two pair",
+    "trips",
+    "straight",
+    "flush",
+    "full house",
+    "quads",
+    "straight flush",
+];
 
 /// Category (`0..=8`) of a hand rank.
 #[inline(always)]
@@ -232,8 +241,10 @@ pub mod naive {
         }
         let flush = cards.iter().all(|&c| suit(c) == suit(cards[0]));
         // groups: (count, rank), sorted by count desc then rank desc
-        let mut groups: Vec<(u8, u8)> =
-            (0..13u8).filter(|&r| counts[r as usize] > 0).map(|r| (counts[r as usize], r)).collect();
+        let mut groups: Vec<(u8, u8)> = (0..13u8)
+            .filter(|&r| counts[r as usize] > 0)
+            .map(|r| (counts[r as usize], r))
+            .collect();
         groups.sort_by(|x, y| y.cmp(x));
         let mut straight_top: Option<u32> = None;
         if groups.len() == 5 {
@@ -267,7 +278,11 @@ pub mod naive {
         };
         let tiebreak = match straight_top {
             Some(top) if category == STRAIGHT || category == STRAIGHT_FLUSH => top << 16,
-            _ => groups.iter().enumerate().map(|(i, g)| (g.1 as u32) << (16 - 4 * i as u32)).fold(0, |acc, x| acc | x),
+            _ => groups
+                .iter()
+                .enumerate()
+                .map(|(i, g)| (g.1 as u32) << (16 - 4 * i as u32))
+                .fold(0, |acc, x| acc | x),
         };
         (category << CATEGORY_SHIFT) | tiebreak
     }

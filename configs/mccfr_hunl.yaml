@@ -1,26 +1,20 @@
 # The real Phase 1 blueprint: heads-up no-limit, 100 big blinds, the action
-# abstraction of DESIGN.md section 5.3, 169 / 1000 / 1000 / 1000 buckets.
+# abstraction of DESIGN.md section 5.3. CPU only.
 #
-#   python scripts/train_mccfr.py --config configs/mccfr_hunl.yaml --threads 16
-#   python scripts/train_mccfr.py --config configs/mccfr_hunl.yaml --threads 16 \
-#       --resume runs/mccfr_hunl/checkpoint.bin        # continue after a stop
+#   python scripts/build_buckets.py --config configs/buckets_hunl.yaml   # once
+#   python scripts/train_mccfr.py --config configs/mccfr_hunl.yaml
+#   python scripts/train_mccfr.py --config configs/mccfr_hunl.yaml \
+#       --resume runs/mccfr_hunl/checkpoint.bin --max-minutes 120   # train on
 #
 # Size. The abstract betting tree at 100bb has 92 / 2,568 / 15,024 / 55,364
-# decision nodes (preflop / flop / turn / river), so the tables hold at most
-# 92 * 169 + 72,956 * 1000 ~= 73M infosets. Measured at ~75 bytes per infoset
-# (key, hash-map slot, f32 regrets and strategy sums), plus up to 2x transient
-# growth slack and ~280 MB of lazily filled bucket caches: expect 6-10 GB of
-# RAM for training, ~2.5 GB extra while exporting, and a ~2 GB strategy file.
-# 32 GB leaves room to raise the postflop buckets to ~2,500.
+# decision nodes (preflop / flop / turn / river), so 169 / 500 / 500 / 500
+# buckets give 36M infosets: 1.1 GB of RAM, a 750 MB checkpoint and a 94 MB
+# strategy file.
 #
-# Time. On the 4-core development container the solver ran ~4M nodes/s
-# (~15-25k iterations/s) with 50 buckets and 1-2M nodes/s with 1000 buckets
-# while the tables were still growing (another workload was running). Scale
-# roughly linearly with cores: on 16 cores expect ~5-8M nodes/s, i.e. ~25-40k
-# iterations/s, so 3B iterations take ~1-1.5 days. The strategy is usable
-# (clearly beats the rule baselines) much earlier; check it with
-#   python scripts/play_match.py --a blueprint:runs/mccfr_hunl/strategy.bin \
-#       --b equity --hands 20000 --duplicate
+# Time. 12 minutes on the 4-core development container (600k iterations) gave
+# a blueprint that beats the rule baselines and that local best response does
+# not exploit. More time keeps helping, and speed scales with the cores. The
+# hour set below is a good first run on a desktop.
 
 engine: rust
 seed: 0
@@ -33,8 +27,10 @@ game:
   ante: 0
 
 mccfr:
-  iterations: 3000000000   # total; one iteration = one traversal per player
-  threads: 16
+  solver: range            # see pokerbot/blueprint/mccfr/README.md
+  iterations: 1000000000   # total; the time limit below normally ends the run
+  max_minutes: 60
+  threads: null            # null = every core
   log_interval_seconds: 60
 
   actions:                 # DESIGN.md 5.3; pot fractions are of the pot after calling
@@ -46,34 +42,20 @@ mccfr:
     river:   [fold, check_call, [raise, 0.5], [raise, 1.0], [raise, 2.0], allin]
 
   cards:
-    buckets: [169, 1000, 1000, 1000]
-    hs_samples: 256        # Monte Carlo samples for the default flop/turn hand strength
-    # Per-street .npy tables indexed by poker_engine.canonical_index replace
-    # the default hand-strength buckets when set (paths relative to the repo
-    # root). Build them with the equity-histogram / EMD k-means of
-    # pokerbot/abstraction (about 1.3 h on the 4070 Ti):
-    #   python scripts/build_buckets.py --config configs/buckets_hunl.yaml --device cuda
-    # then use (bucket counts must match the tables' 1000 per street):
-    # tables: {preflop: null,
-    #          flop: data/abstraction/buckets_hunl/flop.npy,
-    #          turn: data/abstraction/buckets_hunl/turn.npy,
-    #          river: data/abstraction/buckets_hunl/river.npy}
-    # A blueprint trained on tables needs the same files at play time.
-    tables: {preflop: null, flop: null, turn: null, river: null}
+    buckets: [169, 500, 500, 500]
+    # Written by scripts/build_buckets.py (paths relative to the repo root).
+    # Playing the blueprint needs the same files, so do not rebuild them under
+    # a trained one.
+    tables: {preflop: null,
+             flop: data/abstraction/buckets_hunl/flop.npy,
+             turn: data/abstraction/buckets_hunl/turn.npy,
+             river: data/abstraction/buckets_hunl/river.npy}
 
-  # Pluribus schedule scaled to iterations (~25M iterations = 10 minutes on 16
-  # cores): Linear CFR discounting every "10 minutes" for the first "400",
-  # pruning after "200".
-  lcfr_discount_every: 25000000
+  # Linear CFR: iteration t counts t times, for the whole run.
   lcfr_stop: 1000000000
-  prune_start: 500000000
-  prune_prob: 0.95
-  prune_threshold: -300.0  # big blinds
-  regret_floor: -310.0
-  shards: 16384
 
   checkpoint:
     path: runs/mccfr_hunl/checkpoint.bin
-    interval_seconds: 3600
+    interval_seconds: 1200
   output:
     strategy: runs/mccfr_hunl/strategy.bin

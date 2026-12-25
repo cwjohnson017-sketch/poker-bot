@@ -1,12 +1,12 @@
 # poker-bot
 
-A heads-up No-Limit Texas Hold'em bot that learns only from self-play. It is
-built to train on one consumer GPU (an RTX 4070 Ti). The plan, following
-[`DESIGN.md`](DESIGN.md):
+A heads-up No-Limit Texas Hold'em bot that learns only from self-play. It
+trains on one ordinary desktop. The plan, following [`DESIGN.md`](DESIGN.md):
 
-1. A tabular MCCFR blueprint on the CPU.
-2. A neural Deep CFR blueprint on the GPU.
-3. Real-time subgame search.
+1. A tabular MCCFR blueprint on the CPU, trained in about an hour.
+2. Real-time subgame search on top of it.
+3. Optional: a neural Deep CFR blueprint on a GPU (an RTX 4070 Ti), adopted
+   only if it beats the tabular one.
 
 An evaluation harness based on duplicate matches decides whether each new
 version is adopted.
@@ -22,17 +22,18 @@ implementations:
 
 ## Status
 
-Every phase of the design is implemented and tested on CPU. Nothing has been
-run on a GPU yet: the CUDA configs (`*_4070ti.yaml`) carry estimates, not
-measurements, and the first real run happens on the target machine.
+Every phase of the design is implemented and tested on CPU, and the tabular
+blueprint has been trained at full size (100bb, the full action set). Nothing
+has been run on a GPU yet: the CUDA configs (`*_4070ti.yaml`) carry estimates,
+not measurements.
 
 | Phase | Component | State |
 |---|---|---|
 | 0 | Rust engine, torch vectorized env, reference engine | Done. The three agree on random hands; the Rust engine is the source of truth. |
-| 1 | Tabular MCCFR blueprint (Rust solver) | Done. The small config beats the equity baseline by about +660 to +820 mbb/h in duplicate matches. The full run needs the bucket tables below. |
-| 1 | Card bucket tables (equity histograms, EMD k-means) | Done. A 1000/1000/1000 build is estimated at 1 to 2 hours on the 4070 Ti. |
-| 2 | Deep CFR neural blueprint (SD-CFR averaging) | Done. Traversal values verified against brute force; untested at scale. |
-| 3 | Real-time search (range CFR, depth limit, safe gadget) | Done. Converges on river and turn subgames; per-decision speed with a real blueprint is the open risk. |
+| 1 | Tabular MCCFR blueprint (Rust solver) | Done. 12 minutes of training on 4 cores beats the equity baseline by +489 ± 63 mbb/h over 200k hands, and local best response does not exploit it. |
+| 1 | Card bucket tables (equity histograms, EMD k-means) | Done. The production tables take 1.5 minutes on 4 CPU cores. |
+| 2 | Deep CFR neural blueprint (SD-CFR averaging) | Done, optional. Traversal values verified against brute force; untested at scale. |
+| 3 | Real-time search (range CFR, depth limit, safe gadget) | Done. Converges on river and turn subgames, but too slow to play with a real blueprint: a flop decision takes 25 s on 4 CPU cores against a 2 s budget (`pokerbot/search/README.md`). This is the next thing to fix. |
 | - | Evaluation: duplicate matches, ladder, LBR, approximate best response | Done. |
 
 ## What is here
@@ -51,32 +52,38 @@ measurements, and the first real run happens on the target machine.
 | `pokerbot/protocol/` | ACPC-style line protocol over TCP: codec, match server, client. |
 | `configs/` | YAML run configs, one per experiment. See [`configs/README.md`](configs/README.md). |
 | `scripts/` | Entry points: `build_buckets.py`, `train_mccfr.py`, `train_deepcfr.py`, `play_match.py`, `run_ladder.py`, `run_lbr.py`, `run_abr.py`, `serve_match.py`, `play_client.py`. |
-| `tests/` | CPU pytest suite (about 260 tests). |
+| `tests/` | CPU pytest suite (about 310 tests). |
 
-## Training on the RTX 4070 Ti
+## Training
 
-Run the phases in this order. Each step has a tiny CPU config next to the
-real one, so run the tiny one first to check the plumbing.
+Run the phases in this order. Steps 1 to 4 need no GPU.
 
 ```bash
-# 1. Card buckets (GPU, about 1-2 h). Print the real per-street rate first.
-python scripts/build_buckets.py --config configs/buckets_hunl.yaml --limit 20000 --device cuda
-python scripts/build_buckets.py --config configs/buckets_hunl.yaml --device cuda --out data/buckets
+# 1. Card buckets (about 1.5 minutes on 4 cores).
+python scripts/build_buckets.py --config configs/buckets_hunl.yaml
 
-# 2. Tabular blueprint (CPU, 1-1.5 days on 16 cores, 6-10 GB RAM).
-#    Point mccfr.cards.tables in configs/mccfr_hunl.yaml at the tables from step 1.
-python scripts/train_mccfr.py --config configs/mccfr_hunl.yaml --threads 16 --out-dir runs/mccfr_hunl
+# 2. Tabular blueprint (stops after an hour; change it with --max-minutes).
+python scripts/train_mccfr.py --config configs/mccfr_hunl.yaml
 
 # 3. Evaluate it against the baselines and with LBR.
-python scripts/play_match.py --a blueprint:runs/mccfr_hunl/strategy.bin --b equity --hands 200000 --duplicate
+python scripts/play_match.py --a blueprint:runs/mccfr_hunl/strategy.bin --b equity --hands 20000 --duplicate
 python scripts/run_lbr.py --opponent blueprint:runs/mccfr_hunl/strategy.bin --hands 2000 --workers 8
 
-# 4. Neural blueprint (GPU, days). Watch the ladder; adopt only if it beats step 2.
+# 4. Search on top of the blueprint.
+python scripts/play_match.py --a search:blueprint:runs/mccfr_hunl/strategy.bin --b blueprint:runs/mccfr_hunl/strategy.bin --hands 20000 --duplicate
+```
+
+More training time keeps improving the blueprint: add
+`--resume runs/mccfr_hunl/checkpoint.bin --max-minutes 120` to step 2.
+
+The neural blueprint is an experiment, not a step on the way to a working bot.
+It is the only expensive phase (days on a GPU), and it may not beat the
+tabular blueprint at this scale (`DESIGN.md` section 7). Leave it out unless
+you want to try it:
+
+```bash
 python scripts/train_deepcfr.py --config configs/deepcfr_4070ti.yaml --out runs/deepcfr --device cuda
 python scripts/run_ladder.py --agents blueprint:runs/mccfr_hunl/strategy.bin neural:runs/deepcfr --hands 200000
-
-# 5. Search on top of the adopted blueprint.
-python scripts/play_match.py --a search:blueprint:runs/mccfr_hunl/strategy.bin --b blueprint:runs/mccfr_hunl/strategy.bin --hands 20000 --duplicate
 ```
 
 The CUDA configs were sized from CPU measurements and the card's specs. If a
@@ -106,7 +113,7 @@ cd engine && maturin develop --release && cd ..
 ## Tests and lint
 
 ```bash
-make test        # pytest -m "not slow" (under a minute on a laptop CPU)
+make test        # pytest -m "not slow" (several minutes with the Rust engine)
 make test-all    # also runs the full 2.6M five-card evaluator enumeration
 make lint        # ruff check + ruff format --check
 ```

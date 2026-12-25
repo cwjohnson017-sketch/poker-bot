@@ -7,6 +7,7 @@ import poker_engine as pe
 import pytest
 from mccfr_helpers import TINY_BUCKETS, TINY_HS_SAMPLES, tiny_config
 
+from pokerbot.abstraction.buckets import load_config
 from pokerbot.agents import AlwaysCallAgent, RandomAgent
 from pokerbot.blueprint.mccfr import BlueprintAgent, decode_key, make_key, read_strategy
 from pokerbot.blueprint.mccfr.br import best_response, strategy_from_file, uniform_strategy
@@ -144,9 +145,23 @@ def test_small_config_trains_via_driver(tmp_path):
 def test_configs_build_trainers():
     for name in ("mccfr_small.yaml", "mccfr_hunl.yaml"):
         cfg = load_yaml(REPO_ROOT / "configs" / name)
+        cards = cfg["mccfr"]["cards"]
+        tables, cards["tables"] = cards["tables"], None  # built by scripts/build_buckets.py
         t = pe.Trainer(solver_config(cfg))
         info = json.loads(t.config_json)
         assert info["game"]["stacks"] == [10000, 10000]
         assert t.iterations == 0
-    assert info["cards"]["buckets"] == [169, 1000, 1000, 1000]
+    assert info["cards"]["buckets"] == [169, 500, 500, 500]
+    # The production config trains on the tables its bucket config writes.
+    buckets = load_config(REPO_ROOT / "configs" / "buckets_hunl.yaml")
+    for street, sc in buckets.streets.items():
+        assert tables[street] == f"{buckets.out_dir}/{street}.npy" and sc.buckets == 500
+    assert cfg["mccfr"]["solver"] == "range"
     assert len(info["actions"]["streets"][1]) == 6
+
+
+def test_missing_bucket_tables_say_how_to_build_them(tmp_path):
+    cfg = load_yaml(REPO_ROOT / "configs" / "mccfr_hunl.yaml")
+    cfg["mccfr"]["cards"]["tables"]["flop"] = str(tmp_path / "flop.npy")
+    with pytest.raises(FileNotFoundError, match="build_buckets"):
+        train(cfg, iterations=1)

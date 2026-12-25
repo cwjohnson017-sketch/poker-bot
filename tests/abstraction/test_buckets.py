@@ -189,7 +189,7 @@ def test_sample_mode_fits_on_a_subset_and_assigns_all(tmp_path):
 
 def test_configs_parse_and_cli_smoke(tmp_path, capsys):
     hunl = load_config(REPO_ROOT / "configs" / "buckets_hunl.yaml")
-    assert [hunl.streets[s].buckets for s in ("flop", "turn", "river")] == [1000] * 3
+    assert [hunl.streets[s].buckets for s in ("flop", "turn", "river")] == [500] * 3
     assert all(hunl.streets[s].sample for s in ("flop", "turn", "river"))
     assert hunl.limit is None and hunl.device == "cpu"
     tiny = load_config(REPO_ROOT / "configs" / "buckets_tiny.yaml")

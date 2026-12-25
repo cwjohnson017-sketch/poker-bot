@@ -1,15 +1,25 @@
 # Tabular MCCFR blueprint
 
 Phase 1 of `DESIGN.md` (section 5.4): an equilibrium-approximating strategy
-for heads-up no-limit hold'em, trained on the CPU by external-sampling Monte
-Carlo CFR over an abstracted game. The solver is Rust (`engine/src/`), driven
-from Python:
+for heads-up no-limit hold'em, trained on the CPU by Monte Carlo CFR over an
+abstracted game. The solvers are Rust (`engine/src/`), driven from Python.
+
+There are two solvers for the same abstract game, chosen by `mccfr.solver`:
+
+* **`range`** (`RangeTrainer`, `range_cfr.rs`): updates every hand on a
+  sampled board at once. This is the one to train with; see
+  [The range solver](#the-range-solver).
+* **`external`** (`Trainer`, `mccfr.rs`): textbook external sampling, one hand
+  per player per traversal. It is the simple reference that the fast solver is
+  tested against, and the default when a config names no solver.
 
 | File | What |
 |---|---|
 | `engine/src/abstraction.rs` | Action abstraction (abstract -> concrete, de-duplication, raise cap, pseudo-harmonic mapping), card abstraction (`Bucketer` trait, preflop classes, default hand-strength buckets, table buckets). |
 | `engine/src/isomorphism.rs` | Suit-isomorphic canonical hand index `canonical_index` / `canonical_unindex`. |
-| `engine/src/mccfr.rs` | Tables, traversal, `Trainer`, checkpoints, strategy export, `BlueprintStrategy` loader. |
+| `engine/src/mccfr.rs` | External sampling: tables, traversal, `Trainer`, checkpoints, strategy export; the `BlueprintStrategy` loader for both strategy formats. |
+| `engine/src/range_cfr.rs` | The range solver: betting tree, `RangeTrainer`, strategy-against-strategy evaluation, best responses. |
+| `engine/src/boards.rs` | Whole-range board kernels: hand ranking, exact equities, bucket rows. |
 | `engine/src/python_mccfr.rs` | PyO3 bindings (`poker_engine.Trainer`, `ActionAbstraction`, `CardAbstraction`, `BlueprintStrategy`, helpers). |
 | `engine/examples/mccfr_bench.rs` | Throughput and betting-tree size benchmark. |
 | `train.py` | YAML config -> trainer config, training loop with logs, checkpoint, export. Entry point `scripts/train_mccfr.py`. |
@@ -30,32 +40,106 @@ python scripts/train_mccfr.py --config configs/mccfr_small.yaml
 python scripts/play_match.py --a blueprint:runs/mccfr_small/strategy.bin --b equity \
     --hands 20000 --duplicate --seed 0
 
-# the real blueprint
-python scripts/train_mccfr.py --config configs/mccfr_hunl.yaml --threads 16
-# after a stop (Ctrl-C saves a checkpoint and exports first):
-python scripts/train_mccfr.py --config configs/mccfr_hunl.yaml --threads 16 \
-    --resume runs/mccfr_hunl/checkpoint.bin
+# the real blueprint: bucket tables first, then train
+python scripts/build_buckets.py --config configs/buckets_hunl.yaml
+python scripts/train_mccfr.py --config configs/mccfr_hunl.yaml
+# train for longer (Ctrl-C also saves a checkpoint and exports first):
+python scripts/train_mccfr.py --config configs/mccfr_hunl.yaml \
+    --resume runs/mccfr_hunl/checkpoint.bin --max-minutes 120
 ```
 
-`--iterations` is the total target, so a resumed run continues up to it.
+`--iterations` is the total target, so a resumed run continues up to it;
+`--max-minutes` is the training time of this call. Whichever comes first ends
+the run.
 `--out-dir DIR` redirects the checkpoint and strategy. When the match config
 has no `game:` section, `play_match.py` uses the game the blueprint was
 trained on.
 
-### On the target machine (RTX 4070 Ti box, 8-16 cores, 32 GB)
+The GPU is not used in this phase. `threads: null` uses every core.
 
-The GPU is not used in this phase. Set `threads` to the number of physical
-cores. `configs/mccfr_hunl.yaml` (100bb, the DESIGN.md action table,
-169/1000/1000/1000 buckets) has at most ~73M infosets. That is 6-10 GB of RAM
-while training, about 2.5 GB more during the final export, and a ~2 GB
-strategy file. Checkpoints are written every hour to
-`runs/mccfr_hunl/checkpoint.bin`. They are the full tables, so allow for
-~6 GB on disk; the write goes to a temporary file and is renamed at the end.
-Expect 1 to 1.5 days for the configured 3B iterations on 16 cores (see the
-throughput below). Watch the log's `infosets`, `tables` and `rss` columns.
-If RSS stays well under 32 GB, the postflop buckets can go up to ~2,500.
+## The range solver
 
-Measured throughput on the 4-core development container (other jobs were
+Against external sampling on the same abstract game (`mccfr_hunl.yaml`: 100bb,
+full action set, 169/500/500/500 buckets) and the same 4 cores. Scores are
+`compare_strategies` over 20,000 boards, with 95% intervals:
+
+| Range solver trained for | against 12 minutes of external sampling |
+|---|---|
+| 15 s | -236 ± 8 mbb/hand |
+| 30 s | -98 ± 7 mbb/hand |
+| 1 min | +72 ± 7 mbb/hand |
+| 12 min | +333 ± 6 mbb/hand |
+
+So it gets as far in under a minute as external sampling does in 12, with less
+than half the memory (1.2 against 2.5 GB) and a 94 MB strategy file instead of
+828 MB.
+
+The 12-minute blueprint (600k iterations) in the real game:
+
+| Opponent | Result |
+|---|---|
+| `equity` | +489 ± 63 mbb/h (200k hands, duplicate) |
+| `always_call` | +2,049 ± 404 mbb/h (6k hands, duplicate) |
+| `mccfr_small.yaml` blueprint | +334 ± 56 and +409 ± 57 mbb/h (two 200k-hand duplicate matches) |
+| Local best response | loses 2,477 ± 1,027 mbb/h (1,500 hands), so it finds no gross hole |
+
+The small blueprint wins more from the `equity` bot (+652 ± 96) and still loses
+to this one. Margins against weak bots do not rank blueprints; play them
+against each other.
+
+With 200 buckets per street, an exploiter from `best_response_gain` (80k
+iterations) won 236 ± 14 mbb/hand from a 3-minute blueprint and -15 ± 14 from a
+12-minute one. That is a lower bound: a longer-trained exploiter would find
+more.
+
+### How it works
+
+One iteration samples a five-card board and runs one traversal per player.
+
+- **Both ranges, not two hands.** The traversal carries the reach of all 1,081
+  hands of each player. At the traverser's decisions it explores every action
+  and updates the regrets of all hands. At the opponent's decisions it samples
+  one action for the whole range, from the range's aggregate frequencies
+  `q(a)`, and multiplies each hand's reach by `sigma(a | hand) / q(a)`. Every
+  hand's expected reach is then its true reach, so regrets stay unbiased, and
+  `reach * sigma` added to the strategy sum gives the correct average.
+- **Exact terminals.** Showdowns are range against range with card removal, in
+  one sweep over the hands sorted by strength.
+- **Folds valued exactly on the turn and river.** An opponent fold there is
+  added with its probability instead of being sampled. Doing the same on
+  earlier streets costs more boards per second than it is worth.
+- **Flat tables.** The abstract betting tree has 73k decision nodes and does
+  not depend on the cards. It is built once, and an infoset's values sit at a
+  fixed offset: no hashing, no stored keys, no game rules during a traversal.
+  Each node is stored action by action, so its updates stream with SIMD.
+- **Linear CFR** by weighting iteration `t` with `t + 1` (up to `lcfr_stop`)
+  instead of rescaling the tables. `lcfr_discount_every: 0` turns it off. The
+  pruning options, `regret_floor` and `shards` do not apply to this solver.
+
+Regret matching+ (clipping regrets at zero) was tried and lost by about 700
+mbb/hand after a minute of training: with sampled updates the clipped noise
+becomes false positive regret.
+
+### Comparing blueprints
+
+Two functions score strategy files without playing matches. They deal boards,
+not hands, and integrate out both players' hole cards, so a minute gives a
+confidence interval of about 8 mbb/hand.
+
+```python
+import poker_engine as pe
+a, b = pe.BlueprintStrategy("a.bin"), pe.BlueprintStrategy("b.bin")
+pe.compare_strategies(a, b, boards=20000, threads=4)   # (mean, std error), bb/hand
+pe.best_response_gain(a, iterations=40000, threads=4)  # exploitability, lower bound
+```
+
+The strategies must share the game and the action set, but may use different
+card buckets. Both numbers cover on-tree play only. Off-tree bets need a real
+match (`play_match.py`) or LBR.
+
+## External sampling: throughput
+
+Measured on the 4-core development container (other jobs were
 sharing it, so treat these as lower bounds):
 
 | Setup | nodes/s | iterations/s |
@@ -66,9 +150,11 @@ sharing it, so treat these as lower bounds):
 
 A "node" is one visited history, terminal nodes included. An iteration is
 one traversal per player. `cargo run --release --example mccfr_bench --
-<threads> <seconds> <stack_bb> <buckets>` reproduces the numbers.
+<threads> <seconds> <stack_bb> <buckets>` reproduces the numbers. Iterations
+of the two solvers are not comparable: a range iteration updates about a
+thousand times more infosets.
 
-## Algorithm
+## Algorithm (external sampling)
 
 External-sampling MCCFR (Lanctot et al. 2009) with the Pluribus
 modifications (Brown & Sandholm 2019):
@@ -135,6 +221,10 @@ key; the traversal itself is written for `n` players.
 
 ## Tables and checkpoints
 
+A `RangeTrainer` checkpoint (`PBRANGE1`) is the config, the counters and the
+two flat `f32` tables; `--resume` recognizes which solver wrote a file. The
+rest of this section is about the external-sampling `Trainer`.
+
 Each shard holds a `HashMap<(u64, u64) key, (u32 offset, u32 n)>` and a
 `Vec<f32>`. The vector holds `n` regrets followed by `n` strategy sums per
 infoset, `n` being the number of abstract actions available there. Measured
@@ -168,7 +258,14 @@ N x (u64 key_hi, u64 key_lo)    sorted ascending as u128
 P x u16 probs                   round(p * 65535)
 ```
 
-Row `i` has one probability per entry of `ActionAbstraction.legal(state)` at
+The range solver writes the compact `PBSTRAT2` instead: the same header, then
+`u64 N | u64 P` and `P x u8` probabilities (`round(p * 255)`) in the order of
+the betting tree, which the loader rebuilds from the config. It stores no keys
+and is about a seventh of the size. `BlueprintStrategy` and everything on top
+of it (agents, search, LBR) read both; `read_strategy` below reads `PBSTRAT1`
+only.
+
+In `PBSTRAT1`, row `i` has one probability per entry of `ActionAbstraction.legal(state)` at
 that infoset: abstract list order, after de-duplication. Readers are
 `poker_engine.BlueprintStrategy(path)` (binary search, used by the agent) and
 `pokerbot.blueprint.mccfr.read_strategy(path)` (numpy).
@@ -260,3 +357,7 @@ action, on and off the training stack depth.
   as in Pluribus. The HUNL config converts using the expected throughput.
 - The average strategy is kept for every street. Pluribus keeps it only
   preflop and uses real-time search later; Phase 3 search can do the same.
+- The range solver's tables are `f32` with weights that grow linearly. Past
+  roughly 50M iterations (about four hours on 16 cores) new samples fall below the
+  rounding of the largest sums, those of the preflop infosets, which then stop
+  improving. Raise the bucket counts before training that long.

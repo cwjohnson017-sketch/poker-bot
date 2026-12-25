@@ -185,7 +185,7 @@ counts the padded entries.
 # smoke run on the CPU (~10 s): 256 classes per street, 8 buckets
 python scripts/build_buckets.py --config configs/buckets_tiny.yaml
 
-# the real tables: a few minutes on the CPU
+# the real tables: 1.5 minutes on 4 CPU cores
 python scripts/build_buckets.py --config configs/buckets_hunl.yaml
 python scripts/build_buckets.py --config configs/buckets_hunl.yaml --streets river   # one street
 ```
@@ -195,7 +195,7 @@ lines at the end), for example:
 
 ```yaml
   cards:
-    buckets: [169, 1000, 1000, 1000]
+    buckets: [169, 500, 500, 500]
     tables: {preflop: null,
              flop: data/abstraction/buckets_hunl/flop.npy,
              turn: data/abstraction/buckets_hunl/turn.npy,
@@ -224,7 +224,8 @@ buckets:
 | turn | 13,960,050 | 9 s | 35 s | 31 s |
 | river | 123,156,254 | 8 s | 1 s | 3 s |
 
-The whole build takes 2.5 minutes. The per-hand torch kernels need about 43
+The whole build takes 2.5 minutes (1.5 with the 500 buckets of
+`configs/buckets_hunl.yaml`). The per-hand torch kernels need about 43
 hours for the same features on this CPU (6-7M evaluations/s), and an estimated
 1.3 hours on an RTX 4070 Ti.
 

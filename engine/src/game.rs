@@ -189,7 +189,10 @@ impl GameConfig {
             return Err(GameError::InvalidConfig(format!("num_players must be in 2..={MAX_PLAYERS}, got {n}")));
         }
         if self.stacks.len() != n {
-            return Err(GameError::InvalidConfig(format!("stacks has {} entries for {n} players", self.stacks.len())));
+            return Err(GameError::InvalidConfig(format!(
+                "stacks has {} entries for {n} players",
+                self.stacks.len()
+            )));
         }
         if self.stacks.iter().any(|&s| s <= 0) {
             return Err(GameError::InvalidConfig("every stack must be positive".into()));
@@ -568,7 +571,9 @@ impl GameState {
             let mut next = self.clone();
             next.apply_inner(action)?;
             if next.board().contains(&NO_CARD) {
-                return Err(GameError::HiddenCards("cannot deal a street from a masked state".into()));
+                return Err(GameError::HiddenCards(
+                    "cannot deal a street from a masked state".into(),
+                ));
             }
             *self = next;
             return Ok(());
@@ -666,8 +671,9 @@ impl GameState {
             }
             for p in 0..n {
                 if !self.folded[p] {
-                    let h =
-                        self.hole_cards(p).ok_or_else(|| GameError::HiddenCards(format!("hole cards of seat {p}")))?;
+                    let h = self
+                        .hole_cards(p)
+                        .ok_or_else(|| GameError::HiddenCards(format!("hole cards of seat {p}")))?;
                     ranks[p] = evaluate_hole_board(h, board);
                 }
             }
@@ -792,8 +798,9 @@ impl GameState {
         if player >= self.n as usize {
             return Err(GameError::InvalidPlayer(player));
         }
-        let h =
-            self.hole_cards(player).ok_or_else(|| GameError::HiddenCards(format!("hole cards of seat {player}")))?;
+        let h = self
+            .hole_cards(player)
+            .ok_or_else(|| GameError::HiddenCards(format!("hole cards of seat {player}")))?;
         self.write_public_key(out);
         out.push(player as u8);
         out.push(h[0].min(h[1]));

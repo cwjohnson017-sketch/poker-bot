@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from collections.abc import Callable
@@ -125,7 +126,9 @@ def train(
 
     m = cfg.get("mccfr") or {}
     target = int(iterations if iterations is not None else m.get("iterations", 100_000))
-    threads = int(threads if threads is not None else m.get("threads", 1))
+    if threads is None:
+        threads = m.get("threads", 1)
+    threads = int(threads or os.cpu_count() or 1)  # null = every core
     log_every = float(m.get("log_interval_seconds", 10))
     if max_minutes is None:
         max_minutes = m.get("max_minutes")
@@ -134,6 +137,12 @@ def train(
     if solver not in SOLVERS:
         raise ValueError(f"mccfr.solver must be one of {SOLVERS}, got {solver!r}")
     sc = solver_config(cfg)
+    missing = [t for t in sc["cards"]["tables"] if t and not Path(t).exists()]
+    if missing and not resume:
+        raise FileNotFoundError(
+            f"bucket tables not found: {', '.join(missing)}. Build them first, for example with "
+            "python scripts/build_buckets.py --config configs/buckets_hunl.yaml"
+        )
     meta = {
         "git": git_hash(),
         "config_path": str(config_path) if config_path else None,
