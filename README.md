@@ -33,7 +33,7 @@ not measurements.
 | 1 | Tabular MCCFR blueprint (Rust solver) | Done. 12 minutes of training on 4 cores beats the equity baseline by +489 ± 63 mbb/h over 200k hands, and local best response does not exploit it. |
 | 1 | Card bucket tables (equity histograms, EMD k-means) | Done. The production tables take 1.5 minutes on 4 CPU cores. |
 | 2 | Deep CFR neural blueprint (SD-CFR averaging) | Done, optional. Traversal values verified against brute force; untested at scale. |
-| 3 | Real-time search (Rust, CPU) | Done. Solves the rest of the hand from the flop on within 1 to 2 s per decision. Gains 168 ± 42 mbb/hand over the 12-minute blueprint on 4 cores. A slower torch version serves neural blueprints. See [`pokerbot/search/README.md`](pokerbot/search/README.md). |
+| 3 | Real-time search (Rust, CPU) | Done. Solves the rest of the hand from the flop on within 1 to 2 s per decision. Gains about 200 mbb/hand (± 80) over the 12-minute blueprint on 4 cores, and wins its real matches against bots with other bet sizes. A slower torch version serves neural blueprints. See [`pokerbot/search/README.md`](pokerbot/search/README.md). |
 | - | Evaluation: duplicate matches, ladder, LBR, approximate best response | Done. |
 
 ## What is here
@@ -72,7 +72,7 @@ python scripts/run_lbr.py --opponent blueprint:runs/mccfr_hunl/strategy.bin --ha
 # 4. Play with real-time search on top of the blueprint (1 to 2 s per decision).
 python scripts/play_match.py --a search:blueprint:runs/mccfr_hunl/strategy.bin --b equity --hands 200 --duplicate
 
-# What does search gain over this blueprint? (30 minutes, 1 / 0.5 / 0.3 s per street)
+# What does search gain over this blueprint? (30 minutes; 1, 0.5 and 0.3 s on flop, turn, river)
 cd engine && cargo run --release --example search_match -- ../runs/mccfr_hunl/strategy.bin 30 1 0.5 0.3 && cd ..
 ```
 

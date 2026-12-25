@@ -36,8 +36,14 @@ a range for each player.
   each player's range is multiplied by the solved probability of what they did.
   Our own part uses the strategy we really played.
 - **Odd bet sizes.** A bet the abstraction does not have becomes a branch of
-  the tree at its real size. If that happens after we have acted on the street,
-  the tree is rebuilt and our earlier strategy on the street is kept fixed.
+  the tree at its real size, warm-started from the nearest size the blueprint
+  knows. If that happens after we have acted on the street, the tree is rebuilt.
+- **The line that was played** gets special care. At least half of the samples
+  follow it, our own strategy on it stays as it was played, and the opponent
+  takes the observed action with at least 2% of every hand. Without this, a
+  solution that never makes the observed bet has no trained answer to it: the
+  first version of this agent answered unknown bet sizes at random and lost
+  2,400 mbb/h to the `equity` bot.
 - **Hidden cards.** The searcher solves for our whole range and never sees the
   hand we hold. The agent picks that hand's row from the answer.
 
@@ -50,25 +56,39 @@ is ruled out completely.
 All on the 4-core development container (no GPU), on top of a blueprint trained
 there for 12 minutes, with 95% intervals.
 
-**Over whole hands** (`engine/examples/search_match.rs`), searching every street
-gains **168 ± 42 mbb/hand** against the blueprint, compared with playing the
-blueprint alone:
+**Real matches** (`play_match.py`, duplicate), at only 0.15 s per flop decision
+and 0.1 s after it, on one thread:
 
-| Street | Seconds per decision | Gain |
+| Opponent | Search | Blueprint alone |
 |---|---|---|
-| flop | 1.0 | +21 ± 6 mbb/hand |
-| turn | 0.5 | +70 ± 19 mbb/hand |
-| river | 0.3 | +77 ± 25 mbb/hand |
+| `equity` (8,000 hands) | +690 ± 325 mbb/h | +405 ± 312 on the same deals |
+| `mccfr_small.yaml` blueprint, which bets other sizes (5,000 hands) | +502 ± 350 | +372 ± 40 (400,000 other hands) |
+| `always_call` (5,000 hands) | +3,318 ± 570 | +2,049 ± 404 (6,000 other hands) |
 
-The measurement (160 boards, both seats) plays whole ranges and scores each
-street's solution on its own, which removes nearly all card luck. The gains of
-the streets add up to the total. Played hands would need hundreds of thousands
-of decisions for the same precision.
+**Over whole hands** (`engine/examples/search_match.rs`): what searching every
+street gains over playing the blueprint, at 1.0 / 0.5 / 0.3 s per decision on
+the flop / turn / river.
+
+| Opponent | Total, mbb/hand | flop | turn | river |
+|---|---|---|---|---|
+| blueprint | +211 ± 82 | +26 ± 13 | +91 ± 39 | +95 ± 39 |
+| folder | +201 ± 78 | +20 ± 11 | +78 ± 35 | +103 ± 43 |
+| caller | +180 ± 82 | +15 ± 10 | +75 ± 38 | +91 ± 45 |
+| raiser | +224 ± 91 | +38 ± 22 | +106 ± 47 | +80 ± 38 |
+
+This measurement plays whole ranges and scores each street's solution on its
+own, which removes nearly all card luck; the streets add up to the total. The
+folder, caller and raiser are the blueprint with one kind of action made ten
+times as likely. They are there because the blueprint alone is a poor judge: a
+solution can beat it by exploiting its habits. Note what this does not cover:
+every hand stays on the betting tree and each street is solved once, at its
+start. **Always confirm a change with real matches against bots that bet other
+sizes.**
 
 **At the default budgets**, per spot reached in blueprint self-play
 (`engine/examples/search_gain.rs`):
 
-| Street | Seconds | Iterations | Gain per spot | A best response wins, against the blueprint | against the search |
+| Street | Seconds | Iterations | Gain per spot | A best response wins, from the blueprint | from the search |
 |---|---|---|---|---|---|
 | flop | 2.0 | 3,900 | +38 ± 18 mbb | | |
 | turn | 1.0 | 5,600 | +97 ± 62 mbb | 3,099 mbb | 1,483 mbb |
@@ -77,8 +97,8 @@ of decisions for the same precision.
 The turn's best response also attacks the solution's rough plan for the river,
 which real play replaces by a river solve.
 
-**Speed.** In real matches every decision stayed within its budget (2.00, 1.00
-and 1.00 s at most). The torch search needs 25 s for one flop decision with one
+**Speed.** In real matches at the default budgets the slowest decisions took
+2.00, 1.00 and 1.01 s. The torch search needs 25 s for one flop decision with one
 iteration. The agent takes about 10 s to load; a match against the blueprint
 needs 2.7 GB of RAM for both.
 
@@ -98,13 +118,13 @@ blueprint, although its gain against the blueprint looks fine.
 
 ## Limits
 
-- The gains are against this blueprint. A better trained one leaves less to
-  gain, and another opponent may do better or worse.
+- The gains are over a blueprint trained for 12 minutes. A better one leaves
+  less to gain.
 - Re-solving from fixed ranges carries no guarantee against an opponent who
   exploits it by steering into spots the ranges get wrong.
 - Too little time is worse than none: at 0.02 s per decision the river search
-  lost 344 ± 137 mbb per spot to the blueprint. From 0.1 s it gains. Budgets
-  below 1 s on the flop and 0.25 s on the turn were not measured.
+  lost 344 ± 137 mbb per spot to the blueprint. From 0.1 s it gains. The real
+  matches above are the shortest flop and turn budgets tried.
 - Heads-up only, like the blueprint.
 
 # The torch search
