@@ -53,8 +53,34 @@ is ruled out completely.
 
 ## Measured
 
-All on the 4-core development container (no GPU), on top of a blueprint trained
-there for 12 minutes, with 95% intervals.
+All on the 4-core development container (no GPU), with 95% intervals.
+
+### On the one-hour blueprint
+
+This is the finished bot: `mccfr_hunl.yaml` trained for its full hour.
+
+| Real matches, 10,000 duplicate hands each | Search | Blueprint alone, same deals |
+|---|---|---|
+| `equity` | +516 ± 292 mbb/h | +355 ± 263 |
+| `mccfr_small.yaml` blueprint, which bets other sizes | +501 ± 255 | +345 ± 245 |
+
+The matches used only 0.15 s per flop decision and 0.1 s after it, on one
+thread. They show that the bot works, but are too noisy to size the gain. The
+low-noise measurement described below, at 1.0 / 0.5 / 0.3 s per decision, does:
+
+| Opponent | Total, mbb/hand | flop | turn | river |
+|---|---|---|---|---|
+| blueprint | +160 ± 53 | +12 ± 6 | +59 ± 31 | +89 ± 32 |
+| folder | +146 ± 53 | +14 ± 6 | +49 ± 28 | +83 ± 43 |
+| caller | +140 ± 64 | +1 ± 6 | +58 ± 33 | +81 ± 39 |
+| raiser | +180 ± 64 | +17 ± 11 | +60 ± 35 | +103 ± 41 |
+
+In river spots a best response wins 71 mbb from the search and 3,530 mbb from
+the blueprint; in turn spots 1,768 and 3,784 mbb (1 s per decision).
+
+### On a 12-minute blueprint
+
+The tuning was done here.
 
 **Real matches** (`play_match.py`, duplicate), at only 0.15 s per flop decision
 and 0.1 s after it, on one thread:
@@ -118,8 +144,8 @@ blueprint, although its gain against the blueprint looks fine.
 
 ## Limits
 
-- The gains are over a blueprint trained for 12 minutes. A better one leaves
-  less to gain.
+- A better blueprint leaves less to gain: about 210 mbb/hand after 12 minutes of
+  training, 160 after an hour.
 - Re-solving from fixed ranges carries no guarantee against an opponent who
   exploits it by steering into spots the ranges get wrong.
 - Too little time is worse than none: at 0.02 s per decision the river search

@@ -11,10 +11,10 @@
 # buckets give 36M infosets: 1.1 GB of RAM, a 750 MB checkpoint and a 94 MB
 # strategy file.
 #
-# Time. 12 minutes on the 4-core development container (600k iterations) gave
-# a blueprint that beats the rule baselines and that local best response does
-# not exploit. More time keeps helping, and speed scales with the cores. The
-# hour set below is a good first run on a desktop.
+# Time. The hour set below made 3.2M iterations on the 4-core development
+# container. The result beats the rule baselines, local best response does not
+# exploit it, and it wins 68 +- 8 mbb/hand from a 12-minute run. Speed scales
+# with the cores.
 
 engine: rust
 seed: 0

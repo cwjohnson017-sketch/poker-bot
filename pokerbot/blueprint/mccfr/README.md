@@ -92,6 +92,21 @@ iterations) won 236 ± 14 mbb/hand from a 3-minute blueprint and -15 ± 14 from 
 12-minute one. That is a lower bound: a longer-trained exploiter would find
 more.
 
+**One hour** on the same 4 cores (`mccfr_hunl.yaml` as it is, 3.2M iterations):
+
+| Opponent | Result |
+|---|---|
+| 12-minute blueprint | +68 ± 8 mbb/hand (`compare_strategies`) |
+| `equity` | +494 ± 58 mbb/h (200k hands, duplicate) |
+| `mccfr_small.yaml` blueprint | +363 ± 54 mbb/h (200k hands, duplicate) |
+| Local best response | loses 1,413 ± 684 mbb/h (3,000 hands) |
+
+More training is not what limits it on the river: in spots from its own play a
+best response still wins 3,530 mbb there, against 3,295 for the 12-minute
+blueprint. What is missing is resolution, 447 buckets for all river hands.
+Real-time search (`pokerbot/search/README.md`) plays the river without buckets
+and brings this down to 71 mbb.
+
 ### How it works
 
 One iteration samples a five-card board and runs one traversal per player.
