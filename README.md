@@ -33,7 +33,7 @@ not measurements.
 | 1 | Tabular MCCFR blueprint (Rust solver) | Done. 12 minutes of training on 4 cores beats the equity baseline by +489 ± 63 mbb/h over 200k hands, and local best response does not exploit it. |
 | 1 | Card bucket tables (equity histograms, EMD k-means) | Done. The production tables take 1.5 minutes on 4 CPU cores. |
 | 2 | Deep CFR neural blueprint (SD-CFR averaging) | Done, optional. Traversal values verified against brute force; untested at scale. |
-| 3 | Real-time search (range CFR, depth limit, safe gadget) | Done. Converges on river and turn subgames, but too slow to play with a real blueprint: a flop decision takes 25 s on 4 CPU cores against a 2 s budget (`pokerbot/search/README.md`). This is the next thing to fix. |
+| 3 | Real-time search (Rust, CPU) | Done. Solves the rest of the hand from the flop on within 1 to 2 s per decision. Gains 168 ± 42 mbb/hand over the 12-minute blueprint on 4 cores. A slower torch version serves neural blueprints. See [`pokerbot/search/README.md`](pokerbot/search/README.md). |
 | - | Evaluation: duplicate matches, ladder, LBR, approximate best response | Done. |
 
 ## What is here
@@ -46,13 +46,13 @@ not measurements.
 | `pokerbot/abstraction/` | Canonical action spec (Python and Rust in agreement), pseudo-harmonic off-tree mapping, canonical hand indexing, bucket-table builder. See [`pokerbot/abstraction/README.md`](pokerbot/abstraction/README.md). |
 | `pokerbot/blueprint/mccfr/` | Tabular blueprint training driver, `BlueprintAgent`, strategy files. See [`pokerbot/blueprint/mccfr/README.md`](pokerbot/blueprint/mccfr/README.md). |
 | `pokerbot/blueprint/deepcfr/` | Deep CFR: frontier traversal, reservoir memories, networks, trainer, `NeuralBlueprintAgent`. See [`pokerbot/blueprint/deepcfr/README.md`](pokerbot/blueprint/deepcfr/README.md). |
-| `pokerbot/search/` | Subgame tree, range-based DCFR/CFR+, showdown kernel, leaf rollouts, safe resolving gadget, `SearchAgent`. See [`pokerbot/search/README.md`](pokerbot/search/README.md). |
+| `pokerbot/search/` | Real-time search: `EngineSearchAgent` on the Rust solver, and the torch `SearchAgent` (subgame tree, range-based DCFR/CFR+, leaf rollouts, safe resolving gadget). See [`pokerbot/search/README.md`](pokerbot/search/README.md). |
 | `pokerbot/agents/` | The `Agent` protocol, baselines, the `PolicyAgent` protocol, and the spec registry (`equity:samples=100`, `blueprint:<file>`, `neural:<dir>`, `search:<blueprint>`). |
 | `pokerbot/eval/` | Match runner, duplicate matches, bootstrap CIs, checkpoint ladder, LBR, approximate best response, logging. See [`pokerbot/eval/README.md`](pokerbot/eval/README.md). |
 | `pokerbot/protocol/` | ACPC-style line protocol over TCP: codec, match server, client. |
 | `configs/` | YAML run configs, one per experiment. See [`configs/README.md`](configs/README.md). |
 | `scripts/` | Entry points: `build_buckets.py`, `train_mccfr.py`, `train_deepcfr.py`, `play_match.py`, `run_ladder.py`, `run_lbr.py`, `run_abr.py`, `serve_match.py`, `play_client.py`. |
-| `tests/` | CPU pytest suite (about 310 tests). |
+| `tests/` | CPU pytest suite (about 320 tests). |
 
 ## Training
 
@@ -69,8 +69,11 @@ python scripts/train_mccfr.py --config configs/mccfr_hunl.yaml
 python scripts/play_match.py --a blueprint:runs/mccfr_hunl/strategy.bin --b equity --hands 20000 --duplicate
 python scripts/run_lbr.py --opponent blueprint:runs/mccfr_hunl/strategy.bin --hands 2000 --workers 8
 
-# 4. Search on top of the blueprint.
-python scripts/play_match.py --a search:blueprint:runs/mccfr_hunl/strategy.bin --b blueprint:runs/mccfr_hunl/strategy.bin --hands 20000 --duplicate
+# 4. Play with real-time search on top of the blueprint (1 to 2 s per decision).
+python scripts/play_match.py --a search:blueprint:runs/mccfr_hunl/strategy.bin --b equity --hands 200 --duplicate
+
+# What does search gain over this blueprint? (30 minutes, 1 / 0.5 / 0.3 s per street)
+cd engine && cargo run --release --example search_match -- ../runs/mccfr_hunl/strategy.bin 30 1 0.5 0.3 && cd ..
 ```
 
 More training time keeps improving the blueprint: add

@@ -11,6 +11,7 @@ use crate::abstraction::{
     pseudo_harmonic as ph, raise_fraction, AbstractAction, ActionAbstraction, ActionList, Bucketer, CardAbstraction,
     CardAbstractionSpec,
 };
+use crate::boards::{hand_index, HANDS};
 use crate::cards::{validate_cards, Card};
 use crate::game::{Action, GameConfig};
 use crate::isomorphism::{self, board_len, CANONICAL_SIZES};
@@ -18,6 +19,7 @@ use crate::mccfr::{decode_key, make_key, BlueprintStrategy, Seq, SolverConfig, T
 use crate::python::{to_cards, PyAction, PyGameConfig, PyGameState};
 use crate::range_cfr::{self, Contender, RangeTrainer};
 use crate::sim::Rng;
+use crate::subgame::{Blueprint, SearchOptions, Searcher};
 
 fn verr(e: impl ToString) -> PyErr {
     PyValueError::new_err(e.to_string())
@@ -729,7 +731,7 @@ fn range_stats<'py>(py: Python<'py>, t: &RangeTrainer, detailed: bool) -> PyResu
     let d = PyDict::new(py);
     d.set_item("iterations", t.iterations())?;
     d.set_item("nodes", t.nodes())?;
-    d.set_item("infosets", t.tree.infosets)?;
+    d.set_item("infosets", t.tree().infosets)?;
     d.set_item("table_bytes", t.memory_bytes())?;
     d.set_item("rss_bytes", rss_bytes())?;
     d.set_item("seconds_total", t.total_seconds)?;
@@ -741,8 +743,8 @@ fn range_stats<'py>(py: Python<'py>, t: &RangeTrainer, detailed: bool) -> PyResu
     d.set_item("iterations_per_second", rate(r.iterations))?;
     if detailed {
         let mut per = [0u64; 4];
-        for x in &t.tree.decisions {
-            per[x.street as usize] += t.tree.buckets[x.street as usize] as u64;
+        for x in &t.tree().decisions {
+            per[x.street as usize] += t.tree().buckets[x.street as usize] as u64;
         }
         d.set_item("infosets_per_street", per.to_vec())?;
     }
@@ -879,7 +881,7 @@ fn compare_strategies(
     let r = py.detach(|| {
         let x = Contender::new(a, threads)?;
         let y = if a.config.cards == b.config.cards {
-            Contender::with_cards(b, x.cards.clone())?
+            Contender::with_cards(b, x.cards.rows.clone())?
         } else {
             Contender::new(b, threads)?
         };
@@ -915,7 +917,7 @@ fn best_response_gain(
     let r = py.detach(|| {
         let target = Contender::new(s, threads)?;
         let responder = if config.cards == s.config.cards {
-            RangeTrainer::with_cards(config, target.cards.clone())?
+            RangeTrainer::with_cards(config, target.cards.rows.clone())?
         } else {
             RangeTrainer::new(config, threads)?
         };
@@ -1005,6 +1007,103 @@ impl PyBlueprintStrategy {
     }
 }
 
+// ----------------------------------------------------------------------
+// Searcher
+// ----------------------------------------------------------------------
+
+/// Real-time search on top of a blueprint (see engine/src/subgame.rs): solves
+/// the rest of the hand from the start of the current street. `seconds` is
+/// the thinking time per decision on the flop, turn and river; `threads = 0`
+/// uses every core. `warm_start` is how many iterations the blueprint's
+/// strategy counts for at the start of a solve on each of those streets, and
+/// `range_mix` the uniform share mixed into both ranges.
+#[pyclass(name = "Searcher", module = "poker_engine", skip_from_py_object)]
+pub(crate) struct PySearcher {
+    inner: Searcher,
+}
+
+type Decided<'py> = (Vec<PyAction>, Vec<Vec<f32>>, Bound<'py, PyDict>);
+
+#[pymethods]
+impl PySearcher {
+    #[new]
+    #[pyo3(signature = (strategy, seconds=[2.0, 1.0, 1.0], threads=0, warm_start=None, max_river_iterations=1000, range_mix=None, seed=0))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        py: Python<'_>,
+        strategy: PyRef<'_, PyBlueprintStrategy>,
+        seconds: [f64; 3],
+        threads: usize,
+        warm_start: Option<[f32; 3]>,
+        max_river_iterations: u64,
+        range_mix: Option<f32>,
+        seed: u64,
+    ) -> PyResult<Self> {
+        if seconds.iter().any(|x| !(0.0..=86_400.0).contains(x)) {
+            return Err(verr("seconds must be between 0 and a day"));
+        }
+        let mut o = SearchOptions { seed, ..Default::default() };
+        o.seconds[1..].copy_from_slice(&seconds);
+        o.max_iterations[3] = max_river_iterations.max(1);
+        if let Some(w) = warm_start {
+            o.warm_start[1..].copy_from_slice(&w);
+        }
+        if let Some(x) = range_mix {
+            if !(0.0..=1.0).contains(&x) {
+                return Err(verr("range_mix must be in [0, 1]"));
+            }
+            o.range_mix = x;
+        }
+        o.threads = if threads > 0 { threads } else { std::thread::available_parallelism().map_or(1, |n| n.get()) };
+        let s = &strategy.inner;
+        let threads = o.threads;
+        let bp = py.detach(|| Contender::new(s, threads)).map_err(verr)?;
+        Ok(PySearcher { inner: Searcher::new(Blueprint::new(s.config.clone(), bp), o) })
+    }
+
+    /// Forget the current hand.
+    fn new_hand(&mut self) {
+        self.inner.new_hand();
+    }
+
+    /// Search the decision of the player to act at `state` (flop or later) on
+    /// `board`. Only the betting is read from `state`, never hole cards:
+    /// the answer covers every hand. Returns the actions, one row of
+    /// probabilities per hand in `holes`, and statistics (`iterations`,
+    /// `decisions` in the tree, `seconds`, `reused` when an earlier solve of
+    /// the street was continued). Call it once per own decision, in order:
+    /// the answer is remembered as the strategy that was played.
+    fn decide<'py>(
+        &mut self,
+        py: Python<'py>,
+        state: PyRef<'_, PyGameState>,
+        board: Vec<i64>,
+        holes: Vec<[i64; 2]>,
+    ) -> PyResult<Decided<'py>> {
+        let street = state.inner.street();
+        let hands = holes
+            .iter()
+            .map(|h| hand_cards(street, h, &board).map(|(c, _)| hand_index(c[0], c[1])))
+            .collect::<PyResult<Vec<_>>>()?;
+        let board = to_cards(&board)?;
+        if board.len() != board_len(street) {
+            return Err(verr(format!("street {street} needs {} board cards", board_len(street))));
+        }
+        let (inner, state) = (&mut self.inner, &state.inner);
+        let r = py.detach(|| inner.decide(state, &board)).map_err(verr)?;
+        let actions = r.actions.actions().iter().map(|&a| PyAction { inner: a }).collect();
+        let n = r.actions.len;
+        let probs = hands.iter().map(|h| (0..n).map(|a| r.probs[a * HANDS + h]).collect()).collect();
+        let info = PyDict::new(py);
+        info.set_item("street", street)?;
+        info.set_item("iterations", r.iterations)?;
+        info.set_item("decisions", r.decisions)?;
+        info.set_item("seconds", r.seconds)?;
+        info.set_item("reused", r.reused)?;
+        Ok((actions, probs, info))
+    }
+}
+
 /// A concrete action from kind/amount (helper for converting other engines' actions).
 #[pyfunction]
 fn action_from(kind: u8, amount: i64) -> PyResult<PyAction> {
@@ -1022,6 +1121,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTrainer>()?;
     m.add_class::<PyRangeTrainer>()?;
     m.add_class::<PyBlueprintStrategy>()?;
+    m.add_class::<PySearcher>()?;
     m.add_function(wrap_pyfunction!(canonical_index, m)?)?;
     m.add_function(wrap_pyfunction!(canonical_index_batch, m)?)?;
     m.add_function(wrap_pyfunction!(canonical_unindex, m)?)?;

@@ -25,7 +25,21 @@ class GadgetConfig:
 
 
 @dataclass
+class EngineConfig:
+    """Settings of the Rust search (:mod:`pokerbot.search.engine_agent`)."""
+
+    threads: int | None = None  # None = every core
+    # How many iterations the blueprint counts for when a solve starts.
+    warm_start: dict[str, float] = field(
+        default_factory=lambda: {"flop": 10_000.0, "turn": 10_000.0, "river": 0.0}
+    )
+    max_river_iterations: int = 1000
+    range_mix: float = 0.02  # uniform share mixed into both ranges
+
+
+@dataclass
 class SearchConfig:
+    backend: str = "auto"  # engine | torch; auto = engine for tabular blueprints
     device: str = "auto"
     seed: int = 0
     time_budget: dict[int, float] = field(default_factory=lambda: {1: 2.0, 2: 1.0, 3: 1.0})
@@ -36,6 +50,7 @@ class SearchConfig:
     solver: SolverConfig = field(default_factory=SolverConfig)
     leaf: LeafConfig = field(default_factory=LeafConfig)
     gadget: GadgetConfig = field(default_factory=GadgetConfig)
+    engine: EngineConfig = field(default_factory=EngineConfig)
 
     def torch_device(self) -> torch.device:
         if self.device == "auto":
@@ -91,13 +106,20 @@ def search_config(data: dict | str | Path | None = None, **overrides: Any) -> Se
     tcfg = _sub(TreeConfig, tree, TreeConfig(spec=spec))
     scfg = _sub(SolverConfig, data.pop("solver", None))
     gcfg = _sub(GadgetConfig, data.pop("gadget", None))
+    engine = dict(data.pop("engine", None) or {})
+    warm = {**EngineConfig().warm_start, **(engine.pop("warm_start", None) or {})}
+    if set(warm) != {"flop", "turn", "river"}:
+        raise ValueError(f"engine.warm_start takes flop, turn and river, got {sorted(warm)}")
+    ecfg = _sub(EngineConfig, {**engine, "warm_start": warm})
     tb = data.pop("time_budget", None)
     cfg = _sub(SearchConfig, data)
+    if cfg.backend not in ("auto", "engine", "torch"):
+        raise ValueError(f"search.backend must be auto, engine or torch, got {cfg.backend!r}")
     if tb is not None:
         if isinstance(tb, int | float):
             tb = {1: float(tb), 2: float(tb), 3: float(tb)}
         cfg.time_budget = {
             _STREETS.get(k, k) if isinstance(k, str) else int(k): float(v) for k, v in tb.items()
         }
-    cfg.tree, cfg.solver, cfg.leaf, cfg.gadget = tcfg, scfg, leaf, gcfg
+    cfg.tree, cfg.solver, cfg.leaf, cfg.gadget, cfg.engine = tcfg, scfg, leaf, gcfg, ecfg
     return cfg

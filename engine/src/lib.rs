@@ -21,6 +21,7 @@ pub mod mccfr;
 pub mod npy;
 pub mod range_cfr;
 pub mod sim;
+pub mod subgame;
 
 #[cfg(feature = "python")]
 mod python;

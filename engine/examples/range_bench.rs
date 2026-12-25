@@ -32,10 +32,10 @@ fn main() {
     println!(
         "setup {:.1}s: {} decision nodes, {} infosets, {} values, depth {}, {:.2} GB",
         t.elapsed().as_secs_f64(),
-        tr.tree.decisions.len(),
-        tr.tree.infosets,
-        tr.tree.values,
-        tr.tree.max_depth,
+        tr.tree().decisions.len(),
+        tr.tree().infosets,
+        tr.tree().values,
+        tr.tree().max_depth,
         tr.memory_bytes() as f64 / 1e9
     );
     let start = Instant::now();

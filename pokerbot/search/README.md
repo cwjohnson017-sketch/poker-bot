@@ -1,9 +1,113 @@
-# `pokerbot.search`: real-time depth-limited re-solving
+# `pokerbot.search`: real-time search
 
-Phase 3 of `DESIGN.md` (sections 5.3, 5.6). From the flop on, `SearchAgent`
-re-solves the current street at every decision with range-vs-range CFR on
-tensors, using a blueprint for the ranges, for the values at the depth limit
-and for preflop play.
+Phase 3 of `DESIGN.md` (sections 5.3, 5.6). From the flop on, the agent
+re-solves the hand at every decision, starting from the blueprint's ranges.
+There are two implementations behind `search:<blueprint>`:
+
+| `search.backend` | Agent | For |
+|---|---|---|
+| `engine` | `EngineSearchAgent` (Rust, CPU) | `search:blueprint:<strategy file>`. The one to play with. |
+| `torch` | `SearchAgent` (depth-limited, on tensors) | Neural and custom blueprints, and research on the solver. Too slow for real play on a CPU. |
+
+`auto`, the default, picks `engine` for tabular blueprints.
+
+# The engine search
+
+```bash
+python scripts/play_match.py --a search:blueprint:runs/mccfr_hunl/strategy.bin --b equity --hands 200 --duplicate
+```
+
+## How it works
+
+`engine/src/subgame.rs` runs the traversal of the blueprint trainer
+(`engine/src/range_cfr.rs`) on the rest of the current hand: the betting tree
+from the start of the current street, with the real pot, stacks and board, and
+a range for each player.
+
+- **No depth limit and no rollouts.** The solve always goes to the showdown.
+- **Exact hands on the current street.** Each of the 1,326 hands has its own
+  strategy where the decision is made. Later streets use the blueprint's card
+  buckets, and will be solved exactly when they are reached.
+- **Warm start.** On the flop and turn the solve starts from the blueprint's
+  strategy, which counts for as much as 10,000 iterations, and improves on it.
+- **The river is exact.** There are no cards to come, so nothing is sampled:
+  regret matching+ over the whole tree converges to an equilibrium.
+- **Ranges.** Before the flop they come from the blueprint. After a street,
+  each player's range is multiplied by the solved probability of what they did.
+  Our own part uses the strategy we really played.
+- **Odd bet sizes.** A bet the abstraction does not have becomes a branch of
+  the tree at its real size. If that happens after we have acted on the street,
+  the tree is rebuilt and our earlier strategy on the street is kept fixed.
+- **Hidden cards.** The searcher solves for our whole range and never sees the
+  hand we hold. The agent picks that hand's row from the answer.
+
+There is no safe-resolving gadget here. Ranges are fixed at the start of each
+street, as in Pluribus, with 2% uniform mixed in (`range_mix`) so that no hand
+is ruled out completely.
+
+## Measured
+
+All on the 4-core development container (no GPU), on top of a blueprint trained
+there for 12 minutes, with 95% intervals.
+
+**Over whole hands** (`engine/examples/search_match.rs`), searching every street
+gains **168 ± 42 mbb/hand** against the blueprint, compared with playing the
+blueprint alone:
+
+| Street | Seconds per decision | Gain |
+|---|---|---|
+| flop | 1.0 | +21 ± 6 mbb/hand |
+| turn | 0.5 | +70 ± 19 mbb/hand |
+| river | 0.3 | +77 ± 25 mbb/hand |
+
+The measurement (160 boards, both seats) plays whole ranges and scores each
+street's solution on its own, which removes nearly all card luck. The gains of
+the streets add up to the total. Played hands would need hundreds of thousands
+of decisions for the same precision.
+
+**At the default budgets**, per spot reached in blueprint self-play
+(`engine/examples/search_gain.rs`):
+
+| Street | Seconds | Iterations | Gain per spot | A best response wins, against the blueprint | against the search |
+|---|---|---|---|---|---|
+| flop | 2.0 | 3,900 | +38 ± 18 mbb | | |
+| turn | 1.0 | 5,600 | +97 ± 62 mbb | 3,099 mbb | 1,483 mbb |
+| river | 1.0 | 510 | +291 ± 60 mbb | 3,295 mbb | 71 mbb |
+
+The turn's best response also attacks the solution's rough plan for the river,
+which real play replaces by a river solve.
+
+**Speed.** In real matches every decision stayed within its budget (2.00, 1.00
+and 1.00 s at most). The torch search needs 25 s for one flop decision with one
+iteration. The agent takes about 10 s to load; a match against the blueprint
+needs 2.7 GB of RAM for both.
+
+**Warm start.** Gain per spot, and what a best response wins on the turn, by
+the number of iterations the blueprint counts for:
+
+| Warm start | Turn, 0.25 s | Turn, 0.5 s: best response | Flop, 1 s |
+|---|---|---|---|
+| 0 | -61 ± 63 | 2,894 mbb | |
+| 1,000 | +34 ± 57 | 2,821 mbb | |
+| 3,000 | +87 ± 43 | 2,234 mbb | -16 ± 23 |
+| 10,000 | +87 ± 40 | 2,219 mbb | +26 ± 14 |
+| 30,000 | +43 ± 33 | | +17 ± 8 |
+
+On the river a warm start does harm: the solution stays as exploitable as the
+blueprint, although its gain against the blueprint looks fine.
+
+## Limits
+
+- The gains are against this blueprint. A better trained one leaves less to
+  gain, and another opponent may do better or worse.
+- Re-solving from fixed ranges carries no guarantee against an opponent who
+  exploits it by steering into spots the ranges get wrong.
+- Too little time is worse than none: at 0.02 s per decision the river search
+  lost 344 ± 137 mbb per spot to the blueprint. From 0.1 s it gains. Budgets
+  below 1 s on the flop and 0.25 s on the turn were not measured.
+- Heads-up only, like the blueprint.
+
+# The torch search
 
 | Module | Contents |
 |---|---|
@@ -17,6 +121,7 @@ and for preflop play.
 | `solver.py` | `RangeSolver`: DCFR / CFR+, alternating updates, exact best response and exploitability |
 | `gadget.py` | safe resolving gadget, continual-resolving cache |
 | `agent.py` | `SearchAgent`, `make_search_agent` (match runner: `search:<blueprint spec>`) |
+| `engine_agent.py` | `EngineSearchAgent`, the engine search described above |
 | `config.py` | `SearchConfig` loaded from `configs/search_default.yaml` |
 
 ## Decision loop (`SearchAgent`)
@@ -266,7 +371,7 @@ python scripts/play_match.py --a search:blueprint:runs/mccfr_small/strategy.bin 
 python scripts/play_match.py --a search:neural:runs/deepcfr_tiny --b equity
 ```
 
-* `search:blueprint:<strategy file>` -> `TabularBlueprint`
+* `search:blueprint:<strategy file>` with `backend: torch` -> `TabularBlueprint`
   (`pokerbot.blueprint.mccfr.policy.TabularPolicy`). The public history is
   replayed into the training game with the pseudo-harmonic translation
   (`u = 0.5`, cached per history prefix). `policy_combos` buckets all 1,326

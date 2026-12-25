@@ -116,6 +116,7 @@ formats. Python API:
 | `equity_features(street, bins, threads)` | Exact bucket features of a whole street: `(features, equity, weights)` by canonical index |
 | `compare_strategies(a, b, boards, seed, threads)` | Winnings of one strategy file against another, `(mean, std_error)` in bb/hand, with hole cards integrated out |
 | `best_response_gain(strategy, cards, iterations, boards, seed, threads)` | Lower bound on a strategy's exploitability, from a trained best response |
+| `Searcher(strategy, seconds, threads, ...)` | Real-time search from the flop on: `new_hand()`, `decide(state, board, holes)` -> `(actions, probabilities per hand, statistics)` |
 | `BlueprintStrategy(path)` | Exported strategy: `action_probs(abs_state, hole, board)`, `lookup(key)`, `game_config`, `action_abstraction()` |
 | `make_infoset_key`, `decode_infoset_key`, `action_from(kind, amount)` | Helpers |
 
@@ -255,6 +256,7 @@ engine/
   src/boards.rs     whole-range board kernels: exact equities, bucket features, bucket rows
   src/mccfr.rs      external-sampling MCCFR solver, checkpoints, strategy files
   src/range_cfr.rs  range-based MCCFR solver (fast), strategy-vs-strategy evaluation
+  src/subgame.rs    real-time search: subgame solver, searcher, what search gains
   src/npy.rs        minimal .npy reader for bucket tables
   src/python.rs     PyO3 bindings (feature "python")
   src/python_mccfr.rs  PyO3 bindings for the solver and abstractions
@@ -264,5 +266,7 @@ engine/
   examples/throughput.rs        speed measurements
   examples/mccfr_bench.rs       external-sampling throughput, betting-tree sizes
   examples/range_bench.rs       range-based solver throughput (BUCKETS=<table dir>)
+  examples/search_gain.rs       what searching one street gains over a blueprint
+  examples/search_match.rs      what searching every street gains, over whole hands
   examples/features_bench.rs    time of the exact whole-street bucket features
 ```

@@ -1,17 +1,30 @@
-# Real-time search defaults (pokerbot/search, SearchAgent).
-# Sized for an RTX 4070 Ti; see pokerbot/search/README.md for CPU numbers
-# and tuning. Every key is optional; missing keys use the dataclass defaults.
+# Real-time search defaults; see pokerbot/search/README.md for measurements and
+# tuning. Every key is optional; missing keys use the dataclass defaults.
 
 search:
-  device: auto              # auto | cuda | cpu
+  # engine: the Rust search on the CPU (search:blueprint:<file> only).
+  # torch: SearchAgent, for every other blueprint. auto picks engine if it can.
+  backend: auto
   seed: 0
   time_budget:              # seconds per decision: tree + rollouts + solve
     flop: 2.0
     turn: 1.0
     river: 1.0
+  fallback_on_error: true   # play the blueprint if a solve fails
+
+  engine:                   # backend: engine
+    threads: null           # null = every core
+    # How many iterations the blueprint counts for at the start of a solve.
+    # Weaker warm starts lost on flop and turn; the river solves exactly
+    # and does better from scratch.
+    warm_start: {flop: 10000, turn: 10000, river: 0}
+    max_river_iterations: 1000
+    range_mix: 0.02         # uniform share mixed into both ranges
+
+  # Everything below is for backend: torch (sized for an RTX 4070 Ti).
+  device: auto              # auto | cuda | cpu
   min_iterations: 10        # always run at least this many, even over budget
   remove_own_blockers: true # drop combos holding our cards from the opponent range
-  fallback_on_error: true   # play the blueprint if a solve fails
 
   tree:
     actions: default        # default = DEFAULT_SPEC (DESIGN.md 5.3), or 4 lists of actions

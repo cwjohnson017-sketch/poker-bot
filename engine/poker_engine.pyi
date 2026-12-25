@@ -206,3 +206,19 @@ class BlueprintStrategy:
     def action_probs(
         self, abs_state: GameState, hole: Sequence[int], board: Sequence[int]
     ) -> tuple[list[int], list[Action], list[float], bool]: ...
+
+class Searcher:
+    def __init__(
+        self,
+        strategy: BlueprintStrategy,
+        seconds: Sequence[float] = (2.0, 1.0, 1.0),
+        threads: int = 0,
+        warm_start: Sequence[float] | None = None,
+        max_river_iterations: int = 1000,
+        range_mix: float | None = None,
+        seed: int = 0,
+    ) -> None: ...
+    def new_hand(self) -> None: ...
+    def decide(
+        self, state: GameState, board: Sequence[int], holes: Sequence[Sequence[int]]
+    ) -> tuple[list[Action], list[list[float]], dict]: ...

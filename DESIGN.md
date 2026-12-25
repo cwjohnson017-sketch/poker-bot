@@ -245,6 +245,10 @@ shipping strategy.
 This is the largest single strength multiplier and is independent of
 which blueprint we end up with.
 
+This section is the original plan. The agent that plays today
+(`pokerbot/search/README.md`, "The engine search") runs on the CPU, solves every
+street to the end of the hand without a depth limit, and has no gadget.
+
 - Preflop is played from the blueprint.
 - From the flop onward the bot re-solves the remaining game from the
   current public state. Both players' ranges (1,326 combos each, with

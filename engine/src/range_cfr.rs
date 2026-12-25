@@ -40,17 +40,18 @@
 //! node's own lock. Runs on one thread are deterministic.
 
 use std::cell::UnsafeCell;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
-use crate::abstraction::{Bucketer, CardAbstraction, CardAbstractionSpec};
-use crate::boards::{parallel_for, ranked_hands, BucketRows, HAND_CARDS, RIVER_HANDS};
+use crate::abstraction::{ActionAbstraction, ActionList, Bucketer, CardAbstraction, CardAbstractionSpec};
+use crate::boards::{parallel_for, ranked_hands, BucketRows, BLOCKED, HAND_CARDS, RIVER_HANDS};
 use crate::cards::Card;
 use crate::eval::HandRank;
-use crate::game::GameState;
+use crate::game::{Action, GameState};
 use crate::isomorphism::board_len;
 use crate::mccfr::{
     make_key, put_bytes, put_u32, put_u64, read_u32, read_u64, read_vec, regret_matching, write_compact,
@@ -66,8 +67,8 @@ use crate::sim::{fresh_deck, Rng};
 const EXACT_FOLDS_FROM: u8 = 2;
 
 /// Length of the per-hand vectors: the 1,081 hands of a river board.
-const H: usize = RIVER_HANDS;
-type HandVec = [f32; H];
+pub(crate) const H: usize = RIVER_HANDS;
+pub(crate) type HandVec = [f32; H];
 
 // ----------------------------------------------------------------------
 // Betting tree
@@ -105,6 +106,8 @@ pub struct Decision {
 pub struct BettingTree {
     pub decisions: Vec<Decision>,
     pub children: Vec<Node>,
+    /// Abstract index of the action leading to each of `children`.
+    pub indices: Vec<u8>,
     pub root: Node,
     pub buckets: [u32; 4],
     /// Total number of (infoset, action) values.
@@ -119,22 +122,43 @@ impl BettingTree {
         config.validate()?;
         let deck: Vec<Card> = (0..52).collect();
         let root = GameState::new_hand(&config.game, 0, &deck).map_err(|e| e.to_string())?;
+        Self::from_state(&root, &config.actions, config.cards.buckets, Seq::EMPTY, &[])
+    }
+
+    /// The tree below `root` (a decision), whose betting sequence is `seq`.
+    /// `buckets` sets the table widths. The actions in `path`, taken from the
+    /// root on, are part of the tree even where the abstraction lacks them.
+    pub(crate) fn from_state(
+        root: &GameState,
+        actions: &ActionAbstraction,
+        buckets: [u32; 4],
+        seq: Seq,
+        path: &[Action],
+    ) -> Result<BettingTree, String> {
         let mut t = BettingTree {
             decisions: Vec::new(),
             children: Vec::new(),
+            indices: Vec::new(),
             root: Node::Showdown { amount: 0.0 },
-            buckets: config.cards.buckets,
+            buckets,
             values: 0,
             infosets: 0,
             max_actions: 0,
             max_depth: 0,
         };
-        t.root = t.build(config, &root, Seq::EMPTY, 0)?;
+        t.root = t.build(actions, root, seq, 0, Some(path))?;
         Ok(t)
     }
 
-    fn build(&mut self, config: &SolverConfig, s: &GameState, seq: Seq, depth: usize) -> Result<Node, String> {
-        let bb = config.game.big_blind as f32;
+    fn build(
+        &mut self,
+        actions: &ActionAbstraction,
+        s: &GameState,
+        seq: Seq,
+        depth: usize,
+        path: Option<&[Action]>,
+    ) -> Result<Node, String> {
+        let bb = s.big_blind() as f32;
         if s.is_terminal() {
             let c = s.contributed();
             let f = s.folded();
@@ -144,7 +168,7 @@ impl BettingTree {
                 _ => Node::Showdown { amount: c[0].min(c[1]) as f32 / bb },
             });
         }
-        let list = config.actions.legal(s);
+        let list = tree_actions(actions, s, path);
         let n = list.len;
         let street = s.street();
         let id = self.decisions.len();
@@ -166,15 +190,17 @@ impl BettingTree {
         self.max_actions = self.max_actions.max(n);
         self.max_depth = self.max_depth.max(depth + 1);
         self.children.resize(first_child + n, Node::Showdown { amount: 0.0 });
+        self.indices.extend_from_slice(list.indices());
         for k in 0..n {
             let child = s.child(list.action[k]).map_err(|e| e.to_string())?;
-            let node = self.build(config, &child, seq.push(list.index[k]), depth + 1)?;
+            let path = path.and_then(|p| p.split_first()).filter(|(a, _)| **a == list.action[k]).map(|(_, p)| p);
+            let node = self.build(actions, &child, seq.push(list.index[k]), depth + 1, path)?;
             self.children[first_child + k] = node;
         }
         Ok(Node::Decision(id as u32))
     }
 
-    fn max_buckets(&self) -> u32 {
+    pub(crate) fn max_buckets(&self) -> u32 {
         *self.buckets.iter().max().expect("four streets")
     }
 
@@ -204,16 +230,33 @@ impl BettingTree {
     }
 }
 
+/// Abstract index of actions that are in a tree only because they were played.
+pub(crate) const OFF_TREE: u8 = 15;
+
+/// Actions of a tree node at `s`: the abstract ones, plus the first action of
+/// `path` when it is not among them (an observed off-tree bet size).
+pub(crate) fn tree_actions(actions: &ActionAbstraction, s: &GameState, path: Option<&[Action]>) -> ActionList {
+    let mut list = actions.legal(s);
+    if let Some(&a) = path.and_then(|p| p.first()) {
+        if list.position_of_action(a).is_none() {
+            list.index[list.len] = OFF_TREE;
+            list.action[list.len] = a;
+            list.len += 1;
+        }
+    }
+    list
+}
+
 // ----------------------------------------------------------------------
 // Shared tables
 // ----------------------------------------------------------------------
 
 /// `f32` storage shared between threads. Access goes through the per-node
-/// locks of [`RangeTrainer`], or through `&mut`.
+/// locks of [`Core`], or through `&mut`.
 struct SharedValues(Box<[UnsafeCell<f32>]>);
 
 // SAFETY: all shared access is to one decision node's range while holding
-// that node's lock (see `RangeTrainer::lock`).
+// that node's lock (see `Core::lock`).
 unsafe impl Sync for SharedValues {}
 
 impl SharedValues {
@@ -296,6 +339,16 @@ impl RangeCards {
         new
     }
 
+    /// Bucket of every hand on `board` (exactly the cards of `street`), by
+    /// hand index; `None` for hands that share a card with the board.
+    pub(crate) fn hand_buckets(&self, street: usize, board: &[Card]) -> Vec<Option<u16>> {
+        if street == 0 {
+            return self.preflop.iter().map(|&b| Some(b)).collect();
+        }
+        let row = self.rows[street - 1].row(board);
+        HAND_CARDS.iter().map(|&h| Some(row.get(h)).filter(|&b| b != BLOCKED)).collect()
+    }
+
     pub fn memory_bytes(&self) -> u64 {
         self.rows.iter().map(|r| r.memory_bytes()).sum()
     }
@@ -307,8 +360,8 @@ type Buckets = [u16; H];
 
 /// Everything about one sampled board that the traversals need. Hands are
 /// numbered `0..1081` by increasing showdown strength.
-struct Deal {
-    ranked: Vec<(HandRank, u16)>,
+pub(crate) struct Deal {
+    pub(crate) ranked: Vec<(HandRank, u16)>,
     c0: [u8; H],
     c1: [u8; H],
     /// Ends of the groups of equal strength.
@@ -316,14 +369,22 @@ struct Deal {
 }
 
 /// Buckets of all hands of a [`Deal`], per street.
-struct DealBuckets([Buckets; 4]);
+pub(crate) struct DealBuckets([Buckets; 4]);
+
+/// Where hands get their buckets: the rows of a card abstraction, except that
+/// on street `exact` every hand is its own bucket (its hand index).
+#[derive(Clone)]
+pub struct CardView {
+    pub(crate) rows: Arc<RangeCards>,
+    pub(crate) exact: Option<usize>,
+}
 
 impl Deal {
-    fn new() -> Deal {
+    pub(crate) fn new() -> Deal {
         Deal { ranked: Vec::with_capacity(H), c0: [0; H], c1: [0; H], groups: Vec::with_capacity(H) }
     }
 
-    fn set(&mut self, board: &[Card]) {
+    pub(crate) fn set(&mut self, board: &[Card]) {
         ranked_hands(board, &mut self.ranked);
         assert_eq!(self.ranked.len(), H);
         self.groups.clear();
@@ -340,10 +401,15 @@ impl Deal {
 }
 
 impl DealBuckets {
-    fn set(&mut self, deal: &Deal, cards: &RangeCards, counts: &[u32; 4], board: &[Card]) {
+    pub(crate) fn set(&mut self, deal: &Deal, view: &CardView, counts: &[u32; 4], board: &[Card]) {
+        let cards = &*view.rows;
         for street in 0..4 {
             let out = &mut self.0[street];
-            if street == 0 {
+            if view.exact == Some(street) {
+                for (x, &(_, h)) in out.iter_mut().zip(&deal.ranked) {
+                    *x = h;
+                }
+            } else if street == 0 {
                 for (x, &(_, h)) in out.iter_mut().zip(&deal.ranked) {
                     *x = cards.preflop[h as usize];
                 }
@@ -359,8 +425,8 @@ impl DealBuckets {
 }
 
 /// Reach weights of the opponent's hands, with terminal values cached.
-struct Reach {
-    r: HandVec,
+pub(crate) struct Reach {
+    pub(crate) r: HandVec,
     /// Per traverser hand: opponent mass that does not share a card with it.
     live: HandVec,
     /// Per traverser hand: beaten minus beating opponent mass.
@@ -370,13 +436,22 @@ struct Reach {
 }
 
 impl Reach {
-    fn new() -> Reach {
+    pub(crate) fn new() -> Reach {
         Reach { r: [0.0; H], live: [0.0; H], edge: [0.0; H], has_live: false, has_edge: false }
     }
 
     /// Uniform range, scaled so that every hand faces a total mass of 1.
     fn reset(&mut self) {
         self.r = [1.0 / 990.0; H];
+        self.has_live = false;
+        self.has_edge = false;
+    }
+
+    /// Load the weights of a range over all 1,326 hands.
+    pub(crate) fn load(&mut self, deal: &Deal, range: &[f32]) {
+        for (x, &(_, h)) in self.r.iter_mut().zip(&deal.ranked) {
+            *x = range[h as usize];
+        }
         self.has_live = false;
         self.has_edge = false;
     }
@@ -393,7 +468,7 @@ impl Reach {
         self.has_edge = false;
     }
 
-    fn live(&mut self, deal: &Deal) -> &HandVec {
+    pub(crate) fn live(&mut self, deal: &Deal) -> &HandVec {
         if !self.has_live {
             // Alternating accumulators: neighbouring hands often share a
             // card, and one table would serialize those additions.
@@ -418,7 +493,7 @@ impl Reach {
         &self.live
     }
 
-    fn edge(&mut self, deal: &Deal) -> &HandVec {
+    pub(crate) fn edge(&mut self, deal: &Deal) -> &HandVec {
         if !self.has_edge {
             self.live(deal);
             let mut total = 0.0f32;
@@ -451,7 +526,7 @@ impl Reach {
 
 /// Scratch space of one tree level. Bucket tables are laid out like the
 /// solver's: action by action, one value per bucket.
-struct Frame {
+pub(crate) struct Frame {
     /// Strategy per action and bucket.
     sigma: Vec<f32>,
     /// Regret updates per action and bucket.
@@ -464,17 +539,18 @@ struct Frame {
 }
 
 /// Per-thread working memory.
-struct Worker {
-    deal: Box<Deal>,
+pub(crate) struct Worker {
+    pub(crate) deal: Box<Deal>,
     /// The solver's buckets, and the opponent's when they differ.
-    buckets: Box<[DealBuckets; 2]>,
-    frames: Vec<Frame>,
-    out: Box<HandVec>,
+    pub(crate) buckets: Box<[DealBuckets; 2]>,
+    pub(crate) frames: Vec<Frame>,
+    pub(crate) reach: Box<Reach>,
+    pub(crate) out: Box<HandVec>,
 }
 
 impl Worker {
     /// Working memory for `tree`, with room for `max_buckets` per street.
-    fn new(tree: &BettingTree, max_buckets: u32) -> Worker {
+    pub(crate) fn new(tree: &BettingTree, max_buckets: u32) -> Worker {
         let buckets = max_buckets as usize;
         let frames = (0..tree.max_depth + 1)
             .map(|_| Frame {
@@ -489,6 +565,7 @@ impl Worker {
             deal: Box::new(Deal::new()),
             buckets: Box::new([(); 2].map(|_| DealBuckets([[0; H]; 4]))),
             frames,
+            reach: Box::new(Reach::new()),
             out: Box::new([0.0; H]),
         }
     }
@@ -638,85 +715,49 @@ fn sample_action(sigma: &[f32], mass: &[f32], rng: &mut Rng) -> Option<(usize, f
 // Trainer
 // ----------------------------------------------------------------------
 
-const CKPT_MAGIC: &[u8; 8] = b"PBRANGE1";
+/// How much an iteration counts in the regrets and in the average strategy.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Weights {
+    pub(crate) regret: f32,
+    pub(crate) strategy: f32,
+}
 
-/// Range-based MCCFR trainer. See the module docs.
-pub struct RangeTrainer {
-    pub config: SolverConfig,
-    pub tree: BettingTree,
-    cards: Arc<RangeCards>,
+/// Regrets and strategy sums on a betting tree, and the traversal that
+/// updates them: what full training and subgame solving share.
+pub(crate) struct Core {
+    pub(crate) tree: BettingTree,
     regrets: SharedValues,
     sums: SharedValues,
     locks: Box<[Mutex<()>]>,
-    iteration: AtomicU64,
-    nodes: AtomicU64,
-    pub meta: String,
-    pub last_run: RunStats,
-    last_checkpoint: Option<Instant>,
-    pub total_seconds: f64,
     /// When set, the opponent always plays this strategy and only the
-    /// traverser learns: training then converges to a best response.
-    fixed: Option<Contender>,
+    /// traverser learns: solving then converges to a best response.
+    pub(crate) fixed: Option<Contender>,
+    /// Nodes whose strategy was already played and may not change (laid out
+    /// like the node's table).
+    pub(crate) played: HashMap<u32, Vec<f32>>,
+    /// Explore every opponent action instead of sampling one.
+    pub(crate) expand: bool,
+    /// Clip regrets at zero (regret matching+). Only without sampling.
+    pub(crate) clip: bool,
 }
 
-impl RangeTrainer {
-    pub fn new(config: SolverConfig, threads: usize) -> Result<RangeTrainer, String> {
-        config.validate()?;
-        let cards = CardAbstraction::new(config.cards.clone())?;
-        Self::with_cards(config, RangeCards::shared(&cards, threads))
-    }
-
-    /// Use prepared bucket rows, which must come from `config.cards`.
-    pub fn with_cards(config: SolverConfig, cards: Arc<RangeCards>) -> Result<RangeTrainer, String> {
-        let tree = BettingTree::new(&config)?;
-        let regrets = SharedValues::zeroed(tree.values);
-        let sums = SharedValues::zeroed(tree.values);
-        let locks = tree.decisions.iter().map(|_| Mutex::new(())).collect();
-        Ok(RangeTrainer {
-            config,
-            cards,
-            regrets,
-            sums,
-            locks,
+impl Core {
+    pub(crate) fn new(tree: BettingTree) -> Core {
+        Core {
+            regrets: SharedValues::zeroed(tree.values),
+            sums: SharedValues::zeroed(tree.values),
+            locks: tree.decisions.iter().map(|_| Mutex::new(())).collect(),
             tree,
-            iteration: AtomicU64::new(0),
-            nodes: AtomicU64::new(0),
-            meta: String::new(),
-            last_run: RunStats::default(),
-            last_checkpoint: None,
-            total_seconds: 0.0,
             fixed: None,
-        })
+            played: HashMap::new(),
+            expand: false,
+            clip: false,
+        }
     }
 
-    /// Restart training against a fixed opponent strategy. The regrets then
-    /// lead to a best response, read with [`RangeTrainer::greedy`].
-    /// The opponent may use another card abstraction.
-    pub fn respond_to(&mut self, opponent: Contender) -> Result<(), String> {
-        opponent.check_same_tree(&self.tree)?;
-        self.regrets.as_mut().fill(0.0);
-        self.sums.as_mut().fill(0.0);
-        self.iteration.store(0, Ordering::Relaxed);
-        self.fixed = Some(opponent);
-        Ok(())
-    }
-
-    fn worker(&self) -> Worker {
+    pub(crate) fn worker(&self) -> Worker {
         let mine = self.tree.max_buckets();
         Worker::new(&self.tree, self.fixed.as_ref().map_or(mine, |f| mine.max(f.tree.max_buckets())))
-    }
-
-    pub fn iterations(&self) -> u64 {
-        self.iteration.load(Ordering::Relaxed)
-    }
-
-    pub fn nodes(&self) -> u64 {
-        self.nodes.load(Ordering::Relaxed)
-    }
-
-    /// Bytes of the regret and strategy tables plus the bucket rows.
-    pub fn memory_bytes(&self) -> u64 {
-        self.tree.values as u64 * 8 + self.cards.memory_bytes()
     }
 
     #[inline]
@@ -728,11 +769,11 @@ impl RangeTrainer {
     /// `node`, written to `out`; updates `me`'s regrets and the opponent's
     /// strategy sums on the way.
     #[allow(clippy::too_many_arguments)]
-    fn traverse(
+    pub(crate) fn traverse(
         &self,
         node: Node,
         me: u8,
-        weight: f32,
+        weights: Weights,
         deal: &Deal,
         buckets: &[DealBuckets; 2],
         reach: &mut Reach,
@@ -771,26 +812,39 @@ impl RangeTrainer {
         let Frame { sigma, delta, mass, vals, reach: next } = frame;
         let sigma = &mut sigma[..size];
 
+        let played = if self.played.is_empty() { None } else { self.played.get(&id).map(|p| &p[..]) };
         if d.player == me {
-            {
-                let _guard = self.lock(id);
-                // SAFETY: this node's lock is held.
-                sigma.copy_from_slice(unsafe { self.regrets.range(d.offset, size) });
+            if let Some(p) = played {
+                sigma.copy_from_slice(p);
+            } else {
+                {
+                    let _guard = self.lock(id);
+                    // SAFETY: this node's lock is held.
+                    sigma.copy_from_slice(unsafe { self.regrets.range(d.offset, size) });
+                }
+                regret_matching_buckets(sigma, b, mass);
             }
-            regret_matching_buckets(sigma, b, mass);
             for (k, &child) in self.tree.children_of(d).iter().enumerate() {
-                self.traverse(child, me, weight, deal, buckets, reach, rest, rng, nodes, &mut vals[k]);
+                self.traverse(child, me, weights, deal, buckets, reach, rest, rng, nodes, &mut vals[k]);
+            }
+            if played.is_some() {
+                *out = [0.0; H];
+                for (run, v) in sigma.chunks_exact(b).zip(vals.iter()) {
+                    add_weighted(out, run, v, hands);
+                }
+                return;
             }
             node_values_n(n, sigma, vals, hands, b, out, delta);
             let _guard = self.lock(id);
             // SAFETY: this node's lock is held.
             let table = unsafe { self.regrets.range(d.offset, size) };
+            let floor = if self.clip { 0.0 } else { f32::NEG_INFINITY };
             for (x, &y) in table.iter_mut().zip(delta.iter()) {
-                *x += weight * y;
+                *x = (*x + weights.regret * y).max(floor);
             }
         } else {
-            if let Some(fixed) = fixed {
-                sigma.copy_from_slice(&fixed.profile.p[d.offset..d.offset + size]);
+            if let Some(p) = played.or(fixed.map(|f| &f.profile.p[d.offset..d.offset + size])) {
+                sigma.copy_from_slice(p);
                 bucket_mass(mass, &reach.r, hands, b);
             } else {
                 let _guard = self.lock(id);
@@ -802,11 +856,25 @@ impl RangeTrainer {
                 let table = unsafe { self.sums.range(d.offset, size) };
                 for (row, run) in table.chunks_exact_mut(b).zip(sigma.chunks_exact(b)) {
                     for ((x, &p), &m) in row.iter_mut().zip(run).zip(mass.iter()) {
-                        *x += weight * m * p;
+                        *x += weights.strategy * m * p;
                     }
                 }
             }
             let children = self.tree.children_of(d);
+            if self.expand {
+                *out = [0.0; H];
+                for (k, &child) in children.iter().enumerate() {
+                    let run = &sigma[k * b..(k + 1) * b];
+                    if dot(run, &mass[..b]) > 0.0 {
+                        next.act(reach, run, hands, 1.0);
+                        self.traverse(child, me, weights, deal, buckets, next, rest, rng, nodes, &mut vals[0]);
+                        for (o, &v) in out.iter_mut().zip(&vals[0]) {
+                            *o += v;
+                        }
+                    }
+                }
+                return;
+            }
             // A fold ends the hand at a known price, so its share of the
             // range is valued exactly and only the other actions are sampled.
             let mut fold = false;
@@ -815,7 +883,7 @@ impl RangeTrainer {
                     let run = &mut sigma[k * b..(k + 1) * b];
                     if dot(run, &mass[..b]) > 0.0 {
                         next.act(reach, run, hands, 1.0);
-                        self.traverse(children[k], me, weight, deal, buckets, next, rest, rng, nodes, &mut vals[0]);
+                        self.traverse(children[k], me, weights, deal, buckets, next, rest, rng, nodes, &mut vals[0]);
                         fold = true;
                     }
                     run.fill(0.0);
@@ -824,7 +892,7 @@ impl RangeTrainer {
             match sample_action(sigma, &mass[..b], rng) {
                 Some((k, scale)) => {
                     next.act(reach, &sigma[k * b..(k + 1) * b], hands, scale);
-                    self.traverse(children[k], me, weight, deal, buckets, next, rest, rng, nodes, out);
+                    self.traverse(children[k], me, weights, deal, buckets, next, rest, rng, nodes, out);
                 }
                 None => *out = [0.0; H],
             }
@@ -836,32 +904,153 @@ impl RangeTrainer {
         }
     }
 
+    /// Average strategy (`average`) or current regret-matching strategy.
+    /// Infosets without data fall back to the regrets, then to uniform.
+    pub fn profile(&mut self, average: bool) -> Profile {
+        let mut p = vec![0.0f32; self.tree.values];
+        let regrets = &*self.regrets.as_mut();
+        let sums = &*self.sums.as_mut();
+        self.tree.for_each_row(|_, _, row| {
+            let mut x = [0.0f32; 16];
+            let probs = if average { row.normalized(sums, &mut x) } else { None };
+            let probs = probs.unwrap_or_else(|| row.matched(regrets, &mut x).0);
+            row.write(&mut p, probs);
+        });
+        Profile { p }
+    }
+
+    /// Start from a known strategy instead of from scratch: give the actions
+    /// at node `id` regrets proportional to `probs` (laid out like the node's
+    /// table).
+    pub(crate) fn seed(&mut self, id: u32, probs: impl Iterator<Item = f32>, scale: f32) {
+        let offset = self.tree.decisions[id as usize].offset;
+        for (x, p) in self.regrets.as_mut()[offset..].iter_mut().zip(probs) {
+            *x = p * scale;
+        }
+    }
+
+    /// Average strategy at one node, laid out like the node's table; the
+    /// current strategy in buckets without data.
+    pub(crate) fn node_average(&mut self, id: u32) -> Vec<f32> {
+        let d = self.tree.decisions[id as usize];
+        let size = d.n as usize * self.tree.buckets[d.street as usize] as usize;
+        let mut p = vec![0.0f32; size];
+        let regrets = &*self.regrets.as_mut();
+        let sums = &*self.sums.as_mut();
+        for b in 0..self.tree.buckets[d.street as usize] {
+            let row = self.tree.row(&d, b);
+            let mut x = [0.0f32; 16];
+            let probs = row.normalized(sums, &mut x).unwrap_or_else(|| row.matched(regrets, &mut x).0);
+            Row { start: b as usize, ..row }.write(&mut p, probs);
+        }
+        p
+    }
+
+    /// The action with the highest regret at every infoset.
+    pub fn greedy(&mut self) -> Profile {
+        let mut p = vec![0.0f32; self.tree.values];
+        let regrets = &*self.regrets.as_mut();
+        self.tree.for_each_row(|_, _, row| {
+            let best = row.indices().reduce(|x, y| if regrets[y] > regrets[x] { y } else { x });
+            p[best.expect("at least one action")] = 1.0;
+        });
+        Profile { p }
+    }
+}
+
+const CKPT_MAGIC: &[u8; 8] = b"PBRANGE1";
+
+/// Range-based MCCFR trainer. See the module docs.
+pub struct RangeTrainer {
+    pub config: SolverConfig,
+    core: Core,
+    cards: CardView,
+    iteration: AtomicU64,
+    nodes: AtomicU64,
+    pub meta: String,
+    pub last_run: RunStats,
+    last_checkpoint: Option<Instant>,
+    pub total_seconds: f64,
+}
+
+impl RangeTrainer {
+    pub fn new(config: SolverConfig, threads: usize) -> Result<RangeTrainer, String> {
+        config.validate()?;
+        let cards = CardAbstraction::new(config.cards.clone())?;
+        Self::with_cards(config, RangeCards::shared(&cards, threads))
+    }
+
+    /// Use prepared bucket rows, which must come from `config.cards`.
+    pub fn with_cards(config: SolverConfig, cards: Arc<RangeCards>) -> Result<RangeTrainer, String> {
+        let core = Core::new(BettingTree::new(&config)?);
+        Ok(RangeTrainer {
+            config,
+            core,
+            cards: CardView { rows: cards, exact: None },
+            iteration: AtomicU64::new(0),
+            nodes: AtomicU64::new(0),
+            meta: String::new(),
+            last_run: RunStats::default(),
+            last_checkpoint: None,
+            total_seconds: 0.0,
+        })
+    }
+
+    /// Restart training against a fixed opponent strategy. The regrets then
+    /// lead to a best response, read with [`RangeTrainer::greedy`].
+    /// The opponent may use another card abstraction.
+    pub fn respond_to(&mut self, opponent: Contender) -> Result<(), String> {
+        opponent.check_same_tree(&self.core.tree)?;
+        self.core.regrets.as_mut().fill(0.0);
+        self.core.sums.as_mut().fill(0.0);
+        self.iteration.store(0, Ordering::Relaxed);
+        self.core.fixed = Some(opponent);
+        Ok(())
+    }
+
+    pub fn tree(&self) -> &BettingTree {
+        &self.core.tree
+    }
+
+    pub fn iterations(&self) -> u64 {
+        self.iteration.load(Ordering::Relaxed)
+    }
+
+    pub fn nodes(&self) -> u64 {
+        self.nodes.load(Ordering::Relaxed)
+    }
+
+    /// Bytes of the regret and strategy tables plus the bucket rows.
+    pub fn memory_bytes(&self) -> u64 {
+        self.core.tree.values as u64 * 8 + self.cards.rows.memory_bytes()
+    }
+
     fn sample_board(rng: &mut Rng) -> [Card; 5] {
         let mut deck = fresh_deck();
         rng.partial_shuffle(&mut deck, 5);
         [deck[0], deck[1], deck[2], deck[3], deck[4]]
     }
 
-    fn iterate(&self, t: u64, w: &mut Worker, reach: &mut Reach) -> u64 {
+    fn iterate(&self, t: u64, w: &mut Worker) -> u64 {
         let mut rng = Rng::new(self.config.seed ^ t.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let board = Self::sample_board(&mut rng);
         w.deal.set(&board);
-        w.buckets[0].set(&w.deal, &self.cards, &self.tree.buckets, &board);
-        if let Some(f) = &self.fixed {
+        w.buckets[0].set(&w.deal, &self.cards, &self.core.tree.buckets, &board);
+        if let Some(f) = &self.core.fixed {
             w.buckets[1].set(&w.deal, &f.cards, &f.tree.buckets, &board);
         }
         let weight =
             if self.config.lcfr_discount_every == 0 { 1.0 } else { (t.min(self.config.lcfr_stop) + 1) as f32 * 1e-3 };
         let mut nodes = 0;
         for me in 0..2 {
-            reach.reset();
-            self.traverse(
-                self.tree.root,
+            w.reach.reset();
+            self.core.traverse(
+                self.core.tree.root,
                 me,
-                weight,
+                Weights { regret: weight, strategy: weight },
                 &w.deal,
                 &w.buckets,
-                reach,
+                &mut w.reach,
                 &mut w.frames,
                 &mut rng,
                 &mut nodes,
@@ -886,8 +1075,7 @@ impl RangeTrainer {
         let t0 = self.iterations();
         let target = t0 + iterations;
         let nodes0 = self.nodes();
-        let mut workers: Vec<(Worker, Box<Reach>)> =
-            (0..threads).map(|_| (self.worker(), Box::new(Reach::new()))).collect();
+        let mut workers: Vec<Worker> = (0..threads).map(|_| self.core.worker()).collect();
         let mut t = t0;
         while t < target {
             let deadline = Instant::now() + std::time::Duration::from_millis(250);
@@ -895,7 +1083,7 @@ impl RangeTrainer {
             let stop = AtomicBool::new(false);
             let this: &RangeTrainer = &*self;
             std::thread::scope(|scope| {
-                for (w, reach) in workers.iter_mut() {
+                for w in workers.iter_mut() {
                     let (next, stop) = (&next, &stop);
                     scope.spawn(move || {
                         let mut local = 0u64;
@@ -904,7 +1092,7 @@ impl RangeTrainer {
                             if it >= target {
                                 break;
                             }
-                            local += this.iterate(it, w, reach);
+                            local += this.iterate(it, w);
                             if threads > 1 && Instant::now() >= deadline {
                                 stop.store(true, Ordering::Relaxed);
                             }
@@ -936,50 +1124,34 @@ impl RangeTrainer {
         Ok(stats)
     }
 
-    /// Average strategy (`average`) or current regret-matching strategy.
-    /// Infosets without data fall back to the regrets, then to uniform.
+    /// See [`Core::profile`]: the average or the current strategy.
     pub fn profile(&mut self, average: bool) -> Profile {
-        let mut p = vec![0.0f32; self.tree.values];
-        let regrets = &*self.regrets.as_mut();
-        let sums = &*self.sums.as_mut();
-        self.tree.for_each_row(|_, _, row| {
-            let mut x = [0.0f32; 16];
-            let probs = if average { row.normalized(sums, &mut x) } else { None };
-            let probs = probs.unwrap_or_else(|| row.matched(regrets, &mut x).0);
-            row.write(&mut p, probs);
-        });
-        Profile { p }
+        self.core.profile(average)
     }
 
     /// The action with the highest regret at every infoset.
     pub fn greedy(&mut self) -> Profile {
-        let mut p = vec![0.0f32; self.tree.values];
-        let regrets = &*self.regrets.as_mut();
-        self.tree.for_each_row(|_, _, row| {
-            let best = row.indices().reduce(|x, y| if regrets[y] > regrets[x] { y } else { x });
-            p[best.expect("at least one action")] = 1.0;
-        });
-        Profile { p }
+        self.core.greedy()
     }
 
     /// `profile` (of this trainer's tree) as a [`Contender`].
     pub fn contender(&self, profile: Profile) -> Contender {
-        assert_eq!(profile.p.len(), self.tree.values, "profile of another betting tree");
-        Contender { tree: self.tree.clone(), cards: self.cards.clone(), profile }
+        assert_eq!(profile.p.len(), self.core.tree.values, "profile of another betting tree");
+        Contender { tree: self.core.tree.clone(), cards: self.cards.clone(), profile }
     }
 
     /// `(regrets, strategy sums)` of an infoset.
     pub fn get(&self, street: usize, bucket: u32, seq: Seq) -> Option<(Vec<f32>, Vec<f32>)> {
-        let id = self.tree.find(seq)?;
-        let d = &self.tree.decisions[id as usize];
-        if d.street as usize != street || bucket >= self.tree.buckets[street] {
+        let id = self.core.tree.find(seq)?;
+        let d = &self.core.tree.decisions[id as usize];
+        if d.street as usize != street || bucket >= self.core.tree.buckets[street] {
             return None;
         }
-        let row = self.tree.row(d, bucket);
-        let _guard = self.lock(id);
+        let row = self.core.tree.row(d, bucket);
+        let _guard = self.core.lock(id);
         // SAFETY: this node's lock is held, and the row lies inside the node.
         let read = |t: &SharedValues| row.indices().map(|i| unsafe { t.range(i, 1)[0] }).collect();
-        Some((read(&self.regrets), read(&self.sums)))
+        Some((read(&self.core.regrets), read(&self.core.sums)))
     }
 
     // -- persistence --------------------------------------------------
@@ -1003,11 +1175,11 @@ impl RangeTrainer {
         put_u64(&mut head, self.iterations());
         put_u64(&mut head, self.nodes());
         head.extend_from_slice(&self.total_seconds.to_le_bytes());
-        put_u64(&mut head, self.tree.values as u64);
+        put_u64(&mut head, self.core.tree.values as u64);
         let mut w = BufWriter::with_capacity(1 << 20, File::create(&tmp).map_err(io)?);
         w.write_all(&head).map_err(io)?;
         let mut buf = Vec::with_capacity(4 << 16);
-        for table in [&mut self.regrets, &mut self.sums] {
+        for table in [&mut self.core.regrets, &mut self.core.sums] {
             for block in table.as_mut().chunks(1 << 16) {
                 buf.clear();
                 buf.extend(block.iter().flat_map(|x| x.to_le_bytes()));
@@ -1045,15 +1217,15 @@ impl RangeTrainer {
         let seconds = f64::from_bits(read_u64(&mut r)?);
         let values = read_u64(&mut r)?;
         let mut t = RangeTrainer::new(config, threads)?;
-        if t.tree.values as u64 != values {
-            return Err(format!("{path}: has {values} values, its betting tree needs {}", t.tree.values));
+        if t.core.tree.values as u64 != values {
+            return Err(format!("{path}: has {values} values, its betting tree needs {}", t.core.tree.values));
         }
         t.meta = meta;
         t.iteration.store(iterations, Ordering::Relaxed);
         t.nodes.store(nodes, Ordering::Relaxed);
         t.total_seconds = seconds;
         let mut buf = vec![0u8; 4 << 16];
-        for table in [&mut t.regrets, &mut t.sums] {
+        for table in [&mut t.core.regrets, &mut t.core.sums] {
             for block in table.as_mut().chunks_mut(1 << 16) {
                 let bytes = &mut buf[..4 * block.len()];
                 r.read_exact(bytes).map_err(io)?;
@@ -1070,11 +1242,11 @@ impl RangeTrainer {
     /// current strategy, or are left out when no regret is positive. Returns
     /// the number of infosets written.
     pub fn export_strategy(&mut self, path: &str) -> Result<u64, String> {
-        let mut out = vec![0u8; self.tree.values];
-        let regrets = &*self.regrets.as_mut();
-        let sums = &*self.sums.as_mut();
+        let mut out = vec![0u8; self.core.tree.values];
+        let regrets = &*self.core.regrets.as_mut();
+        let sums = &*self.core.sums.as_mut();
         let mut count = 0;
-        self.tree.for_each_row(|_, _, row| {
+        self.core.tree.for_each_row(|_, _, row| {
             let mut x = [0.0f32; 16];
             let probs = match row.normalized(sums, &mut x) {
                 Some(p) => p,
@@ -1179,7 +1351,7 @@ impl Profile {
 /// A strategy together with the card abstraction it was made for.
 pub struct Contender {
     pub tree: BettingTree,
-    pub cards: Arc<RangeCards>,
+    pub cards: CardView,
     pub profile: Profile,
 }
 
@@ -1192,7 +1364,7 @@ impl Contender {
     pub fn with_cards(s: &BlueprintStrategy, cards: Arc<RangeCards>) -> Result<Contender, String> {
         let tree = BettingTree::new(&s.config)?;
         let profile = Profile::from_strategy(&tree, s);
-        Ok(Contender { tree, cards, profile })
+        Ok(Contender { tree, cards: CardView { rows: cards, exact: None }, profile })
     }
 
     fn check_same_tree(&self, other: &BettingTree) -> Result<(), String> {
@@ -1230,8 +1402,8 @@ pub fn play(a: &Contender, b: &Contender, boards: usize, seed: u64, threads: usi
         boards,
         threads,
         16,
-        || (Worker::new(&a.tree, max_buckets), Box::new(Reach::new())),
-        |(w, reach), i| {
+        || Worker::new(&a.tree, max_buckets),
+        |w, i| {
             let mut rng = Rng::new(seed ^ (i as u64 + 1).wrapping_mul(0xD6E8_FEB8_6659_FD93));
             let board = RangeTrainer::sample_board(&mut rng);
             w.deal.set(&board);
@@ -1240,9 +1412,9 @@ pub fn play(a: &Contender, b: &Contender, boards: usize, seed: u64, threads: usi
             }
             let mut total = 0.0f64;
             for seat in 0..2u8 {
-                reach.reset();
-                let mut t = Table { a, b, seat, deal: &w.deal, buckets: &w.buckets, rng: &mut rng };
-                t.value(a.tree.root, reach, &mut w.frames, &mut w.out);
+                w.reach.reset();
+                let mut t = Table { a, b, seat, deal: &w.deal, buckets: &w.buckets, rng: Some(&mut rng) };
+                t.value(a.tree.root, &mut w.reach, &mut w.frames, &mut w.out);
                 total += w.out.iter().map(|&x| x as f64).sum::<f64>() / H as f64;
             }
             results[i].store((total / 2.0).to_bits(), Ordering::Relaxed);
@@ -1255,19 +1427,20 @@ pub fn play(a: &Contender, b: &Contender, boards: usize, seed: u64, threads: usi
     Ok(PlayResult { mean, std_error: (var / n).sqrt(), boards })
 }
 
-/// One board of [`play`] with `a` in `seat`.
-struct Table<'a> {
-    a: &'a Contender,
-    b: &'a Contender,
-    seat: u8,
-    deal: &'a Deal,
-    buckets: &'a [DealBuckets; 2],
-    rng: &'a mut Rng,
+/// One board of a game between `a` in `seat` and `b`.
+pub(crate) struct Table<'a> {
+    pub(crate) a: &'a Contender,
+    pub(crate) b: &'a Contender,
+    pub(crate) seat: u8,
+    pub(crate) deal: &'a Deal,
+    pub(crate) buckets: &'a [DealBuckets; 2],
+    /// Samples `b`'s actions; `None` explores all of them.
+    pub(crate) rng: Option<&'a mut Rng>,
 }
 
 impl Table<'_> {
     /// Values of all of `a`'s hands at `node`.
-    fn value(&mut self, node: Node, reach: &mut Reach, frames: &mut [Frame], out: &mut HandVec) {
+    pub(crate) fn value(&mut self, node: Node, reach: &mut Reach, frames: &mut [Frame], out: &mut HandVec) {
         let id = match node {
             Node::Fold { folder, amount } => {
                 let x = if folder == self.seat { -amount } else { amount };
@@ -1302,12 +1475,66 @@ impl Table<'_> {
             let (sigma, b, street) = self.b.sigma(id);
             let hands = &self.buckets[1].0[street];
             bucket_mass(mass, &reach.r, hands, b);
-            let Some((k, scale)) = sample_action(sigma, &mass[..b], self.rng) else {
+            let Some(rng) = self.rng.as_deref_mut() else {
+                *out = [0.0; H];
+                for (k, &child) in children.iter().enumerate() {
+                    let run = &sigma[k * b..(k + 1) * b];
+                    if dot(run, &mass[..b]) > 0.0 {
+                        next.act(reach, run, hands, 1.0);
+                        self.value(child, next, rest, &mut vals[0]);
+                        for (o, &v) in out.iter_mut().zip(&vals[0]) {
+                            *o += v;
+                        }
+                    }
+                }
+                return;
+            };
+            let Some((k, scale)) = sample_action(sigma, &mass[..b], rng) else {
                 *out = [0.0; H];
                 return;
             };
             next.act(reach, &sigma[k * b..(k + 1) * b], hands, scale);
             self.value(children[k], next, rest, out);
+        }
+    }
+}
+
+impl Table<'_> {
+    /// Values of the best response to `b` from `seat`, which knows its exact
+    /// hand and `b`'s strategy. Exact on the river only: earlier it would
+    /// also know the cards to come.
+    pub(crate) fn best_response(&mut self, node: Node, reach: &mut Reach, frames: &mut [Frame], out: &mut HandVec) {
+        let id = match node {
+            Node::Decision(id) => id,
+            _ => return self.value(node, reach, frames, out),
+        };
+        let d = &self.b.tree.decisions[id as usize];
+        let children = self.b.tree.children_of(d);
+        let (frame, rest) = frames.split_first_mut().expect("one frame per level");
+        let Frame { mass, vals, reach: next, .. } = frame;
+        if d.player == self.seat {
+            *out = [f32::NEG_INFINITY; H];
+            for &child in children {
+                self.best_response(child, reach, rest, &mut vals[0]);
+                for (o, &v) in out.iter_mut().zip(&vals[0]) {
+                    *o = o.max(v);
+                }
+            }
+        } else {
+            let (sigma, b, street) = self.b.sigma(id);
+            let hands = &self.buckets[1].0[street];
+            bucket_mass(mass, &reach.r, hands, b);
+            *out = [0.0; H];
+            for (k, &child) in children.iter().enumerate() {
+                let run = &sigma[k * b..(k + 1) * b];
+                if dot(run, &mass[..b]) > 0.0 {
+                    next.act(reach, run, hands, 1.0);
+                    self.best_response(child, next, rest, &mut vals[0]);
+                    for (o, &v) in out.iter_mut().zip(&vals[0]) {
+                        *o += v;
+                    }
+                }
+            }
         }
     }
 }
@@ -1328,18 +1555,18 @@ pub fn best_response_gain(
     responder.run(iterations, threads, || true)?;
     let greedy = responder.greedy();
     let best = responder.contender(greedy);
-    play(&best, responder.fixed.as_ref().expect("set above"), boards, seed ^ 0x5EED, threads)
+    play(&best, responder.core.fixed.as_ref().expect("set above"), boards, seed ^ 0x5EED, threads)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::abstraction::{AbstractAction::*, ActionAbstraction};
     use crate::game::GameConfig;
     use crate::mccfr::Trainer;
     use std::sync::OnceLock;
 
-    fn tiny_config() -> SolverConfig {
+    pub(crate) fn tiny_config() -> SolverConfig {
         let street = vec![Fold, CheckCall, RaisePot(1.0), AllIn];
         SolverConfig {
             game: GameConfig::new(2, 1_000, 50, 100, 0),
@@ -1351,11 +1578,11 @@ mod tests {
     }
 
     /// The tiny card abstraction and its rows, prepared once for all tests.
-    fn tiny_cards() -> &'static (CardAbstraction, Arc<RangeCards>) {
+    pub(crate) fn tiny_cards() -> &'static (CardAbstraction, Arc<RangeCards>) {
         static CARDS: OnceLock<(CardAbstraction, Arc<RangeCards>)> = OnceLock::new();
         CARDS.get_or_init(|| {
             let ca = CardAbstraction::new(tiny_config().cards).unwrap();
-            let rows = Arc::new(RangeCards::new(&ca, 4));
+            let rows = RangeCards::shared(&ca, 4);
             (ca, rows)
         })
     }
@@ -1430,7 +1657,7 @@ mod tests {
         let board = RangeTrainer::sample_board(&mut Rng::new(2));
         deal.set(&board);
         let mut hands = DealBuckets([[0; H]; 4]);
-        hands.set(&deal, cards, &buckets, &board);
+        hands.set(&deal, &CardView { rows: cards.clone(), exact: None }, &buckets, &board);
         for i in (0..H).step_by(13) {
             for street in 0..4 {
                 let b = hands.0[street][i] as u32;
@@ -1452,14 +1679,14 @@ mod tests {
         assert_eq!((b.iterations(), &b.config), (200, &a.config));
         b.run(100, 1, || true).unwrap();
         // Resuming continues the same run bit for bit.
-        assert_eq!(a.regrets.as_mut(), b.regrets.as_mut());
-        assert_eq!(a.sums.as_mut(), b.sums.as_mut());
+        assert_eq!(a.core.regrets.as_mut(), b.core.regrets.as_mut());
+        assert_eq!(a.core.sums.as_mut(), b.core.sums.as_mut());
 
         let path = temp_path("s.bin");
         let n = a.export_strategy(&path).unwrap();
         let s = BlueprintStrategy::load(&path).unwrap();
         assert_eq!((s.len() as u64, s.keys().len() as u64), (n, n));
-        let loaded = Profile::from_strategy(&a.tree, &s);
+        let loaded = Profile::from_strategy(a.tree(), &s);
         let avg = a.profile(true);
         for (x, y) in loaded.p.iter().zip(&avg.p) {
             assert!((x - y).abs() < 0.01, "{x} vs {y}");

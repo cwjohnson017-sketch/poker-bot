@@ -243,10 +243,15 @@ class SearchAgent(BaseAgent):
         return to_action(engine, kind, amount)
 
 
-def make_search_agent(blueprint_spec: str = "uniform", **kwargs: Any) -> SearchAgent:
+def make_search_agent(blueprint_spec: str = "uniform", **kwargs: Any) -> BaseAgent:
     """Factory behind ``search:<blueprint spec>`` in the match runner:
-    ``search:uniform``, ``search:blueprint:<strategy file>`` (tabular MCCFR),
+    ``search:blueprint:<strategy file>`` (tabular MCCFR), ``search:uniform``,
     ``search:neural:<checkpoint dir>`` (Deep CFR), or a registered prefix.
+
+    A tabular blueprint gets the fast
+    :class:`~pokerbot.search.engine_agent.EngineSearchAgent`, unless
+    ``backend: torch`` asks for this module's :class:`SearchAgent`, which
+    serves every other blueprint.
 
     ``kwargs`` may hold ``config`` (a YAML path or mapping), ``blueprint``
     (keyword arguments for the blueprint factory, e.g. ``{last_n: 8}`` for a
@@ -256,5 +261,14 @@ def make_search_agent(blueprint_spec: str = "uniform", **kwargs: Any) -> SearchA
     config = kwargs.pop("config", None)
     bp_kwargs = dict(kwargs.pop("blueprint", None) or {})
     name = kwargs.pop("name", None) or f"search:{blueprint_spec or 'uniform'}"
-    bp = make_blueprint(blueprint_spec or "uniform", **bp_kwargs)
-    return SearchAgent(bp, config, name=name, **kwargs)
+    cfg = config if isinstance(config, SearchConfig) else search_config(config, **kwargs)
+    prefix, _, path = (blueprint_spec or "uniform").partition(":")
+    if cfg.backend == "engine" and prefix != "blueprint":
+        raise ValueError(f"the engine search needs a tabular blueprint, not {blueprint_spec!r}")
+    if prefix == "blueprint" and cfg.backend != "torch":
+        if not path:
+            raise ValueError("search:blueprint needs a strategy file: search:blueprint:<path>")
+        from .engine_agent import EngineSearchAgent
+
+        return EngineSearchAgent(path, cfg, name=name)
+    return SearchAgent(make_blueprint(blueprint_spec or "uniform", **bp_kwargs), cfg, name=name)
