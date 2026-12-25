@@ -19,6 +19,7 @@
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::OnceLock;
 
+use crate::boards::{river_equities, HANDS, HAND_CARDS, RIVER_HANDS};
 use crate::cards::Card;
 use crate::eval::evaluate_masks;
 use crate::game::{Action, ActionKind, Chips, GameConfig, GameState, LegalActions};
@@ -373,10 +374,26 @@ pub fn config_of(state: &GameState) -> GameConfig {
 // Card abstraction
 // ----------------------------------------------------------------------
 
+/// Call `f(hand index, cards)` for every hand that shares no card with `board`.
+fn for_live_hands(board: &[Card], mut f: impl FnMut(usize, [Card; 2])) {
+    let dead: u64 = board.iter().fold(0, |m, &c| m | 1 << c);
+    for (h, &[a, b]) in HAND_CARDS.iter().enumerate() {
+        if dead & (1 << a | 1 << b) == 0 {
+            f(h, [a, b]);
+        }
+    }
+}
+
 /// Maps `(street, hole, board)` to a bucket in `0..num_buckets(street)`.
 pub trait Bucketer: Send + Sync {
     fn bucket(&self, street: usize, hole: [Card; 2], board: &[Card]) -> u32;
     fn num_buckets(&self, street: usize) -> u32;
+    /// Buckets of all hands on `board` (exactly the cards of `street`), by
+    /// [`hand_index`](crate::boards::hand_index); hands that share a card
+    /// with the board are left alone.
+    fn bucket_board(&self, street: usize, board: &[Card], out: &mut [u16]) {
+        for_live_hands(board, |h, hole| out[h] = self.bucket(street, hole, board) as u16);
+    }
 }
 
 impl<F: Fn(usize, [Card; 2], &[Card]) -> u32 + Send + Sync> Bucketer for (F, [u32; 4]) {
@@ -617,6 +634,24 @@ impl Bucketer for CardAbstraction {
 
     fn num_buckets(&self, street: usize) -> u32 {
         self.spec.buckets[street]
+    }
+
+    fn bucket_board(&self, street: usize, board: &[Card], out: &mut [u16]) {
+        if street == 3 && self.tables[3].is_none() {
+            // The default river bucket is exact hand strength: one sweep
+            // instead of 990 evaluations per hand.
+            let mut ranked = Vec::with_capacity(RIVER_HANDS);
+            let mut eq = vec![0.0f32; HANDS];
+            river_equities(board, &mut ranked, &mut eq);
+            let n = self.spec.buckets[3];
+            for &(_, h) in &ranked {
+                // Back to the exact half-win count, then as `default_bucket`.
+                let hs = (eq[h as usize] as f64 * 1980.0).round() * 0.5 / 990.0;
+                out[h as usize] = ((hs * n as f64) as u32).min(n - 1) as u16;
+            }
+            return;
+        }
+        for_live_hands(board, |h, hole| out[h] = self.bucket(street, hole, board) as u16);
     }
 }
 

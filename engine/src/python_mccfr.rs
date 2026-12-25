@@ -2,7 +2,7 @@
 //! solver: `ActionAbstraction`, `CardAbstraction`, `Trainer`,
 //! `BlueprintStrategy` and helper functions.
 
-use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
+use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyKeyboardInterrupt, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
@@ -16,6 +16,7 @@ use crate::game::{Action, GameConfig};
 use crate::isomorphism::{self, board_len, CANONICAL_SIZES};
 use crate::mccfr::{decode_key, make_key, BlueprintStrategy, Seq, SolverConfig, Trainer};
 use crate::python::{to_cards, PyAction, PyGameConfig, PyGameState};
+use crate::range_cfr::{self, Contender, RangeTrainer};
 use crate::sim::Rng;
 
 fn verr(e: impl ToString) -> PyErr {
@@ -305,6 +306,26 @@ fn hand_strength(hole: Vec<i64>, board: Vec<i64>, samples: u32, seed: u64) -> Py
     };
     let (h, b) = hand_cards(street, &hole, &board)?;
     Ok(crate::abstraction::hand_strength(h, &b, samples, &mut Rng::new(seed)))
+}
+
+type FeatureArrays<'py> = (Bound<'py, PyArray2<f32>>, Bound<'py, PyArray1<f32>>, Bound<'py, PyArray1<u32>>);
+
+/// Exact bucket features of every canonical class of `street` (1..=3):
+/// `(features [N, D], equity [N], weights [N])`, indexed by
+/// `canonical_index`. River: `D = 1`, the equity against a random hand.
+/// Flop and turn: `D = bins`, the histogram of river equities over every
+/// runout. `equity` is the mean equity and `weights` counts the raw hands of
+/// each class. Works board by board (see engine/src/boards.rs).
+#[pyfunction]
+#[pyo3(signature = (street, bins=10, threads=1))]
+fn equity_features<'py>(py: Python<'py>, street: usize, bins: usize, threads: usize) -> PyResult<FeatureArrays<'py>> {
+    if !(1..=3).contains(&street) || bins == 0 {
+        return Err(verr("equity_features needs street in 1..=3 and bins >= 1"));
+    }
+    let f = py.detach(|| crate::boards::equity_features(street, bins, threads));
+    let n = f.equity.len();
+    let features = PyArray1::from_vec(py, f.features).reshape([n, f.columns])?;
+    Ok((features, PyArray1::from_vec(py, f.equity), PyArray1::from_vec(py, f.weights)))
 }
 
 /// Infoset key from street, bucket and abstract betting sequence.
@@ -690,6 +711,220 @@ impl PyTrainer {
 }
 
 // ----------------------------------------------------------------------
+// RangeTrainer
+// ----------------------------------------------------------------------
+
+/// Range-based MCCFR trainer (see engine/src/range_cfr.rs): same config
+/// dict and methods as `Trainer`, and the same abstract game, but every
+/// traversal updates all hands on a sampled board at once. Uses
+/// `lcfr_discount_every` only as a switch (0 = no linear weighting),
+/// `lcfr_stop` as the iteration after which weights stop growing; the pruning
+/// options, `regret_floor` and `shards` do not apply. `threads` are used to prepare the bucket rows.
+#[pyclass(name = "RangeTrainer", module = "poker_engine", skip_from_py_object)]
+pub(crate) struct PyRangeTrainer {
+    inner: RangeTrainer,
+}
+
+fn range_stats<'py>(py: Python<'py>, t: &RangeTrainer, detailed: bool) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("iterations", t.iterations())?;
+    d.set_item("nodes", t.nodes())?;
+    d.set_item("infosets", t.tree.infosets)?;
+    d.set_item("table_bytes", t.memory_bytes())?;
+    d.set_item("rss_bytes", rss_bytes())?;
+    d.set_item("seconds_total", t.total_seconds)?;
+    let r = t.last_run;
+    d.set_item("last_run_iterations", r.iterations)?;
+    d.set_item("last_run_seconds", r.seconds)?;
+    let rate = |x: u64| if r.seconds > 0.0 { x as f64 / r.seconds } else { 0.0 };
+    d.set_item("nodes_per_second", rate(r.nodes))?;
+    d.set_item("iterations_per_second", rate(r.iterations))?;
+    if detailed {
+        let mut per = [0u64; 4];
+        for x in &t.tree.decisions {
+            per[x.street as usize] += t.tree.buckets[x.street as usize] as u64;
+        }
+        d.set_item("infosets_per_street", per.to_vec())?;
+    }
+    Ok(d)
+}
+
+#[pymethods]
+impl PyRangeTrainer {
+    #[new]
+    #[pyo3(signature = (config=None, threads=1))]
+    fn new(py: Python<'_>, config: Option<&Bound<'_, PyDict>>, threads: usize) -> PyResult<Self> {
+        let (c, meta) = match config {
+            Some(d) => parse_solver_config(d)?,
+            None => (SolverConfig::default(), String::new()),
+        };
+        let mut t = py.detach(|| RangeTrainer::new(c, threads)).map_err(verr)?;
+        t.meta = meta;
+        Ok(PyRangeTrainer { inner: t })
+    }
+
+    /// Run `iterations` iterations (one board, one traversal per player) on
+    /// `threads` threads, releasing the GIL; Ctrl-C as in `Trainer.run`.
+    #[pyo3(signature = (iterations, threads=1))]
+    fn run<'py>(&mut self, py: Python<'py>, iterations: u64, threads: usize) -> PyResult<Bound<'py, PyDict>> {
+        let t = &mut self.inner;
+        let mut interrupted = false;
+        let res = py.detach(|| {
+            t.run(iterations, threads, || {
+                interrupted = !Python::attach(|py| py.check_signals().is_ok());
+                !interrupted
+            })
+        });
+        res.map_err(verr)?;
+        if interrupted {
+            return Err(PyKeyboardInterrupt::new_err("training interrupted"));
+        }
+        range_stats(py, &self.inner, false)
+    }
+
+    #[pyo3(signature = (detailed=false))]
+    fn stats<'py>(&self, py: Python<'py>, detailed: bool) -> PyResult<Bound<'py, PyDict>> {
+        range_stats(py, &self.inner, detailed)
+    }
+
+    #[getter]
+    fn iterations(&self) -> u64 {
+        self.inner.iterations()
+    }
+
+    #[getter]
+    fn config_json(&self) -> String {
+        self.inner.config.to_json()
+    }
+
+    #[getter]
+    fn meta(&self) -> String {
+        self.inner.meta.clone()
+    }
+
+    #[setter]
+    fn set_meta(&mut self, meta: String) {
+        self.inner.meta = meta;
+    }
+
+    #[getter]
+    fn game_config(&self) -> PyGameConfig {
+        PyGameConfig::from_rust(&self.inner.config.game)
+    }
+
+    #[pyo3(signature = (path, interval_seconds))]
+    fn set_checkpoint(&mut self, path: Option<String>, interval_seconds: f64) {
+        self.inner.config.checkpoint_path = path;
+        self.inner.config.checkpoint_interval = interval_seconds;
+    }
+
+    fn action_abstraction(&self) -> PyActionAbstraction {
+        PyActionAbstraction { inner: self.inner.config.actions.clone() }
+    }
+
+    fn save(&mut self, py: Python<'_>, path: String) -> PyResult<()> {
+        let t = &mut self.inner;
+        py.detach(|| t.save(&path)).map_err(verr)
+    }
+
+    /// Load a checkpoint written by `save`.
+    #[staticmethod]
+    #[pyo3(signature = (path, threads=1))]
+    fn load(py: Python<'_>, path: String, threads: usize) -> PyResult<Self> {
+        let t = py.detach(|| RangeTrainer::load(&path, threads)).map_err(verr)?;
+        Ok(PyRangeTrainer { inner: t })
+    }
+
+    /// Whether the file at `path` is a checkpoint of this solver (rather
+    /// than of `Trainer`).
+    #[staticmethod]
+    fn is_checkpoint(path: String) -> bool {
+        RangeTrainer::is_checkpoint(&path)
+    }
+
+    /// Write the averaged strategy in the compact format; returns the
+    /// number of infosets written.
+    fn export_strategy(&mut self, py: Python<'_>, path: String) -> PyResult<u64> {
+        let t = &mut self.inner;
+        py.detach(|| t.export_strategy(&path)).map_err(verr)
+    }
+
+    /// `(regrets, strategy_sums)` of an infoset key, or None off the tree.
+    fn lookup(&self, key: u128) -> Option<(Vec<f32>, Vec<f32>)> {
+        let (street, bucket, seq) = decode_key(key);
+        self.inner.get(street, bucket, seq)
+    }
+}
+
+/// Winnings of strategy `a` against `b` in big blinds per hand, both seats
+/// averaged: `(mean, std_error)`. The strategies must share the game and the
+/// action set but may use different card buckets. Hole cards are integrated
+/// out over `boards` sampled boards, so this needs far fewer deals than a
+/// match between agents (which also covers off-tree play).
+#[pyfunction]
+#[pyo3(signature = (a, b, boards=20000, seed=0, threads=1))]
+fn compare_strategies(
+    py: Python<'_>,
+    a: PyRef<'_, PyBlueprintStrategy>,
+    b: PyRef<'_, PyBlueprintStrategy>,
+    boards: usize,
+    seed: u64,
+    threads: usize,
+) -> PyResult<(f64, f64)> {
+    let (a, b) = (&a.inner, &b.inner);
+    // Checked again on the trees, but preparing the buckets takes a while.
+    if a.config.game != b.config.game || a.config.actions != b.config.actions {
+        return Err(verr("the strategies use different games or action sets"));
+    }
+    let r = py.detach(|| {
+        let x = Contender::new(a, threads)?;
+        let y = if a.config.cards == b.config.cards {
+            Contender::with_cards(b, x.cards.clone())?
+        } else {
+            Contender::new(b, threads)?
+        };
+        range_cfr::play(&x, &y, boards, seed, threads)
+    });
+    r.map(|r| (r.mean, r.std_error)).map_err(verr)
+}
+
+/// Lower bound on how much `strategy` can be exploited, in big blinds per
+/// hand: `(mean, std_error)`. Trains a best response for `iterations`
+/// iterations on the same betting tree and plays it on `boards` fresh boards.
+/// `cards` (a dict like the trainer's `cards`) gives the responder other,
+/// usually finer, buckets than the strategy's own. Compare values only for
+/// the same `iterations` and `cards`.
+#[pyfunction]
+#[pyo3(signature = (strategy, cards=None, iterations=20000, boards=20000, seed=0, threads=1))]
+fn best_response_gain(
+    py: Python<'_>,
+    strategy: PyRef<'_, PyBlueprintStrategy>,
+    cards: Option<&Bound<'_, PyAny>>,
+    iterations: u64,
+    boards: usize,
+    seed: u64,
+    threads: usize,
+) -> PyResult<(f64, f64)> {
+    let mut config = strategy.inner.config.clone();
+    config.checkpoint_interval = 0.0;
+    config.seed ^= seed;
+    if cards.is_some() {
+        config.cards = parse_cards(cards)?;
+    }
+    let s = &strategy.inner;
+    let r = py.detach(|| {
+        let target = Contender::new(s, threads)?;
+        let responder = if config.cards == s.config.cards {
+            RangeTrainer::with_cards(config, target.cards.clone())?
+        } else {
+            RangeTrainer::new(config, threads)?
+        };
+        range_cfr::best_response_gain(target, responder, iterations, boards, seed, threads)
+    });
+    r.map(|r| (r.mean, r.std_error)).map_err(verr)
+}
+
+// ----------------------------------------------------------------------
 // BlueprintStrategy
 // ----------------------------------------------------------------------
 
@@ -742,6 +977,11 @@ impl PyBlueprintStrategy {
         self.inner.lookup(key)
     }
 
+    /// Keys of all stored infosets (for small games and tests).
+    fn keys(&self) -> Vec<u128> {
+        self.inner.keys()
+    }
+
     /// For the player to act at the on-tree `abs_state` holding `hole` with
     /// the real `board`: `(indices, actions, probs, found)` where `indices`
     /// are abstract indices, `actions` the concrete actions in `abs_state`,
@@ -780,6 +1020,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyActionAbstraction>()?;
     m.add_class::<PyCardAbstraction>()?;
     m.add_class::<PyTrainer>()?;
+    m.add_class::<PyRangeTrainer>()?;
     m.add_class::<PyBlueprintStrategy>()?;
     m.add_function(wrap_pyfunction!(canonical_index, m)?)?;
     m.add_function(wrap_pyfunction!(canonical_index_batch, m)?)?;
@@ -788,6 +1029,9 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(preflop_class, m)?)?;
     m.add_function(wrap_pyfunction!(pseudo_harmonic, m)?)?;
     m.add_function(wrap_pyfunction!(hand_strength, m)?)?;
+    m.add_function(wrap_pyfunction!(equity_features, m)?)?;
+    m.add_function(wrap_pyfunction!(compare_strategies, m)?)?;
+    m.add_function(wrap_pyfunction!(best_response_gain, m)?)?;
     m.add_function(wrap_pyfunction!(make_infoset_key, m)?)?;
     m.add_function(wrap_pyfunction!(decode_infoset_key, m)?)?;
     m.add_function(wrap_pyfunction!(action_from, m)?)?;

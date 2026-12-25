@@ -91,10 +91,7 @@ pub fn cards_from_str(s: &str) -> Result<Vec<Card>, CardError> {
     if !compact.len().is_multiple_of(2) {
         return Err(CardError(format!("invalid card list {s:?}")));
     }
-    compact
-        .chunks(2)
-        .map(|c| card_from_str(std::str::from_utf8(c).unwrap_or("??")))
-        .collect()
+    compact.chunks(2).map(|c| card_from_str(std::str::from_utf8(c).unwrap_or("??"))).collect()
 }
 
 /// Check that every card is in `0..52` and no card repeats.
