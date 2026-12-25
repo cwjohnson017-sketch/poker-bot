@@ -230,16 +230,17 @@ impl BettingTree {
     }
 }
 
-/// Abstract index of actions that are in a tree only because they were played.
+/// Abstract index of a played action that resembles no abstract one.
 pub(crate) const OFF_TREE: u8 = 15;
 
 /// Actions of a tree node at `s`: the abstract ones, plus the first action of
-/// `path` when it is not among them (an observed off-tree bet size).
+/// `path` when it is not among them (an observed bet of an unknown size). That
+/// one gets the abstract index of the nearest known size.
 pub(crate) fn tree_actions(actions: &ActionAbstraction, s: &GameState, path: Option<&[Action]>) -> ActionList {
     let mut list = actions.legal(s);
     if let Some(&a) = path.and_then(|p| p.first()) {
         if list.position_of_action(a).is_none() {
-            list.index[list.len] = OFF_TREE;
+            list.index[list.len] = actions.translate(s, s, a, 0.5).unwrap_or(OFF_TREE);
             list.action[list.len] = a;
             list.len += 1;
         }
@@ -688,15 +689,20 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// Sample an action of a range with bucket masses `mass` and strategy
-/// `sigma`: the action, and `1 / probability`. `None` for an empty range.
-fn sample_action(sigma: &[f32], mass: &[f32], rng: &mut Rng) -> Option<(usize, f32)> {
+/// `sigma`: the action, and `1 / probability`. Half of the samples go to
+/// `prefer`, if the range plays it. `None` for an empty range.
+fn sample_action(sigma: &[f32], mass: &[f32], prefer: Option<usize>, rng: &mut Rng) -> Option<(usize, f32)> {
     let mut q = [0.0f64; 16];
     let mut n = 0;
     for run in sigma.chunks_exact(mass.len()) {
         q[n] = dot(mass, run) as f64;
         n += 1;
     }
-    let total: f64 = q[..n].iter().sum();
+    let mut total: f64 = q[..n].iter().sum();
+    if let Some(k) = prefer.filter(|&k| q[k] > 0.0) {
+        q[k] += total;
+        total *= 2.0;
+    }
     let mut u = rng.uniform() * total;
     let mut pick = None;
     for (k, &qk) in q[..n].iter().enumerate() {
@@ -714,6 +720,9 @@ fn sample_action(sigma: &[f32], mass: &[f32], rng: &mut Rng) -> Option<(usize, f
 // ----------------------------------------------------------------------
 // Trainer
 // ----------------------------------------------------------------------
+
+/// Smallest probability of the actions that were really taken.
+const TREMBLE: f32 = 0.02;
 
 /// How much an iteration counts in the regrets and in the average strategy.
 #[derive(Clone, Copy, Debug)]
@@ -735,6 +744,13 @@ pub(crate) struct Core {
     /// Nodes whose strategy was already played and may not change (laid out
     /// like the node's table).
     pub(crate) played: HashMap<u32, Vec<f32>>,
+    /// Nodes that were passed in the real hand, with the action taken there.
+    /// What follows it is what the solve is for, so at least half of the
+    /// samples take it, and unless the node's strategy is in `played`, its
+    /// player takes it with every hand at least a share [`TREMBLE`] of the
+    /// time. Otherwise a solution that never plays the action would leave the
+    /// answer to it untrained.
+    pub(crate) passed: HashMap<u32, usize>,
     /// Explore every opponent action instead of sampling one.
     pub(crate) expand: bool,
     /// Clip regrets at zero (regret matching+). Only without sampling.
@@ -750,6 +766,7 @@ impl Core {
             tree,
             fixed: None,
             played: HashMap::new(),
+            passed: HashMap::new(),
             expand: false,
             clip: false,
         }
@@ -813,6 +830,15 @@ impl Core {
         let sigma = &mut sigma[..size];
 
         let played = if self.played.is_empty() { None } else { self.played.get(&id).map(|p| &p[..]) };
+        let passed = if self.passed.is_empty() { None } else { self.passed.get(&id).copied() };
+        let tremble = |sigma: &mut [f32]| {
+            if let Some(taken) = passed {
+                for (k, run) in sigma.chunks_exact_mut(b).enumerate() {
+                    let floor = if k == taken { TREMBLE } else { 0.0 };
+                    run.iter_mut().for_each(|x| *x = *x * (1.0 - TREMBLE) + floor);
+                }
+            }
+        };
         if d.player == me {
             if let Some(p) = played {
                 sigma.copy_from_slice(p);
@@ -823,6 +849,7 @@ impl Core {
                     sigma.copy_from_slice(unsafe { self.regrets.range(d.offset, size) });
                 }
                 regret_matching_buckets(sigma, b, mass);
+                tremble(sigma);
             }
             for (k, &child) in self.tree.children_of(d).iter().enumerate() {
                 self.traverse(child, me, weights, deal, buckets, reach, rest, rng, nodes, &mut vals[k]);
@@ -851,6 +878,7 @@ impl Core {
                 // SAFETY: this node's lock is held.
                 sigma.copy_from_slice(unsafe { self.regrets.range(d.offset, size) });
                 regret_matching_buckets(sigma, b, mass);
+                tremble(sigma);
                 bucket_mass(mass, &reach.r, hands, b);
                 // SAFETY: as above.
                 let table = unsafe { self.sums.range(d.offset, size) };
@@ -889,7 +917,7 @@ impl Core {
                     run.fill(0.0);
                 }
             }
-            match sample_action(sigma, &mass[..b], rng) {
+            match sample_action(sigma, &mass[..b], passed, rng) {
                 Some((k, scale)) => {
                     next.act(reach, &sigma[k * b..(k + 1) * b], hands, scale);
                     self.traverse(children[k], me, weights, deal, buckets, next, rest, rng, nodes, out);
@@ -1489,7 +1517,7 @@ impl Table<'_> {
                 }
                 return;
             };
-            let Some((k, scale)) = sample_action(sigma, &mass[..b], rng) else {
+            let Some((k, scale)) = sample_action(sigma, &mass[..b], None, rng) else {
                 *out = [0.0; H];
                 return;
             };
@@ -1647,6 +1675,29 @@ pub(crate) mod tests {
                 assert!((edge[i] as f64 - e).abs() < 1e-5, "edge {} vs {e}", edge[i]);
             }
         }
+    }
+
+    #[test]
+    fn sampling_is_unbiased_and_favours_the_line_played() {
+        let (sigma, mass) = ([0.7f32, 0.2, 0.25, 0.8, 0.05, 0.0], [3.0f32, 1.0]);
+        let mut rng = Rng::new(4);
+        let n = 200_000;
+        for prefer in [None, Some(2), Some(0)] {
+            let (mut hits, mut weights) = ([0u32; 3], [0.0f64; 3]);
+            for _ in 0..n {
+                let (k, scale) = sample_action(&sigma, &mass, prefer, &mut rng).unwrap();
+                hits[k] += 1;
+                weights[k] += scale as f64;
+            }
+            for (k, w) in weights.iter().enumerate() {
+                assert!((w / n as f64 - 1.0).abs() < 0.03, "action {k}: {w}");
+            }
+            if let Some(k) = prefer {
+                assert!(hits[k] > n / 2);
+            }
+        }
+        assert!(sample_action(&[0.0, 0.0, 1.0, 1.0], &mass, Some(0), &mut rng).unwrap().0 == 1);
+        assert!(sample_action(&sigma, &[0.0, 0.0], Some(1), &mut rng).is_none());
     }
 
     #[test]

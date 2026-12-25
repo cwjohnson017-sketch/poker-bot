@@ -28,14 +28,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::abstraction::{config_of, ActionAbstraction, ActionList};
+use crate::abstraction::{config_of, AbstractAction, ActionAbstraction, ActionList};
 use crate::boards::{parallel_for, HANDS, HAND_CARDS};
 use crate::cards::Card;
 use crate::game::{Action, GameState};
 use crate::isomorphism::board_len;
 use crate::mccfr::{Seq, SolverConfig};
 use crate::range_cfr::{
-    tree_actions, BettingTree, CardView, Contender, Core, Node, Profile, RangeCards, Table, Weights, Worker, H,
+    tree_actions, BettingTree, CardView, Contender, Core, Decision, Node, Profile, RangeCards, Table, Weights, Worker,
+    H,
 };
 use crate::sim::Rng;
 
@@ -70,6 +71,33 @@ fn mix_uniform(range: &mut Range, board: &[Card], eps: f32) {
     for (x, u) in range.iter_mut().zip(uniform) {
         *x = (1.0 - eps) * *x + eps * u;
     }
+}
+
+/// Decisions that two betting trees share, matched from the given nodes on by
+/// abstract action: `(node of a, node of b, for each action of a the same
+/// action of b)`. The trees may offer different actions and have other pots.
+fn matching(a: &BettingTree, from_a: Node, b: &BettingTree, from_b: Node) -> Vec<(u32, u32, Vec<Option<usize>>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![(from_a, from_b)];
+    while let Some(pair) = stack.pop() {
+        let (Node::Decision(i), Node::Decision(j)) = pair else { continue };
+        let (x, y) = (&a.decisions[i as usize], &b.decisions[j as usize]);
+        if (x.street, x.player) != (y.street, y.player) {
+            continue;
+        }
+        let of = |t: &'_ BettingTree, d: &Decision| {
+            t.indices[d.first_child as usize..d.first_child as usize + d.n as usize].to_vec()
+        };
+        let theirs = of(b, y);
+        let twin: Vec<Option<usize>> = of(a, x).iter().map(|k| theirs.iter().position(|j| j == k)).collect();
+        for (k, t) in twin.iter().enumerate() {
+            if let Some(t) = t {
+                stack.push((a.children_of(x)[k], b.children_of(y)[*t]));
+            }
+        }
+        out.push((i, j, twin));
+    }
+    out
 }
 
 /// The game from the start of the current street on.
@@ -141,38 +169,21 @@ impl Subgame {
         let scale = pot * strength.powf(1.5) / 3f32.sqrt();
         let from = &bp.strategy;
         let buckets = from.cards.rows.hand_buckets(self.street, &self.board);
-        let mut stack = vec![(self.core.tree.root, Node::Decision(at))];
-        while let Some((a, b)) = stack.pop() {
-            let (Node::Decision(a), Node::Decision(b)) = (a, b) else { continue };
-            let (x, y) = (self.core.tree.decisions[a as usize], from.tree.decisions[b as usize]);
-            if (x.street, x.player) != (y.street, y.player) {
-                continue;
-            }
-            // Match actions by abstract index; pots may differ after an
-            // off-tree bet, so either side can lack some.
-            let index =
-                |t: &BettingTree, d: &crate::range_cfr::Decision, k: usize| t.indices[d.first_child as usize + k];
-            let twin: Vec<Option<usize>> = (0..x.n as usize)
-                .map(|k| (0..y.n as usize).find(|&j| index(&from.tree, &y, j) == index(&self.core.tree, &x, k)))
-                .collect();
+        for (i, j, twin) in matching(&self.core.tree, self.core.tree.root, &from.tree, Node::Decision(at)) {
+            let (x, y) = (self.core.tree.decisions[i as usize], from.tree.decisions[j as usize]);
             let width = from.tree.buckets[y.street as usize] as usize;
-            let run = |j: usize| &from.profile.p[y.offset + j * width..y.offset + (j + 1) * width];
             let mut probs = Vec::with_capacity(x.n as usize * HANDS);
             for t in &twin {
-                match t {
-                    Some(j) if x.street as usize == self.street => {
-                        probs.extend(buckets.iter().map(|b| b.map_or(0.0, |b| run(*j)[b as usize])))
+                let run = t.map(|t| &from.profile.p[y.offset + t * width..y.offset + (t + 1) * width]);
+                match run {
+                    Some(run) if x.street as usize == self.street => {
+                        probs.extend(buckets.iter().map(|b| b.map_or(0.0, |b| run[b as usize])))
                     }
-                    Some(j) => probs.extend_from_slice(run(*j)),
-                    None => {
-                        let n = self.core.tree.buckets[x.street as usize] as usize;
-                        probs.extend(std::iter::repeat_n(0.0, n))
-                    }
+                    Some(run) => probs.extend_from_slice(run),
+                    None => probs.resize(probs.len() + self.core.tree.buckets[x.street as usize] as usize, 0.0),
                 }
             }
-            self.core.seed(a, probs.into_iter(), scale);
-            let (cx, cy) = (self.core.tree.children_of(&x), from.tree.children_of(&y));
-            stack.extend(twin.iter().enumerate().filter_map(|(k, t)| Some((cx[k], cy[(*t)?]))));
+            self.core.seed(i, probs.into_iter(), scale);
         }
     }
 
@@ -276,6 +287,19 @@ impl Subgame {
             s.apply(a).ok()?;
         }
         Some(out)
+    }
+
+    /// Tell the solver what happened so far: the actions of the street and the
+    /// strategies already played (by position in `path`).
+    fn observe(&mut self, path: &[Action], played: &[(usize, Vec<f32>)]) -> Result<(), String> {
+        let nodes = self.walk(path).ok_or("the path is part of the tree")?;
+        for ((id, list), a) in nodes.iter().zip(path) {
+            self.core.passed.insert(*id, list.position_of_action(*a).ok_or("the path is part of the tree")?);
+        }
+        for (at, p) in played {
+            self.core.played.insert(nodes[*at].0, p.clone());
+        }
+        Ok(())
     }
 
     /// Average strategy of all hands at a node of the current street:
@@ -529,10 +553,6 @@ impl Searcher {
                 } else {
                     let ranges = h.game.ranges.clone();
                     h.game = self.subgame(&state, start, board, &path, ranges, at)?;
-                    let nodes = h.game.walk(&path).ok_or("the path is part of the new tree")?;
-                    for (at, p) in &h.played {
-                        h.game.core.played.insert(nodes[*at].0, p.clone());
-                    }
                 }
                 h
             }
@@ -559,6 +579,7 @@ impl Searcher {
                 Street { start, history: history[..start].to_vec(), played: Vec::new(), game }
             }
         };
+        hand.game.observe(&path, &hand.played)?;
         let budget = Duration::from_secs_f64(self.options.seconds[street]).saturating_sub(begin.elapsed());
         hand.game.solve(budget, self.options.max_iterations[street], self.options.threads);
         self.hand = Some(hand);
@@ -703,24 +724,70 @@ struct Spot {
     ranges: [Range; 2],
 }
 
+/// Opponents a solution is scored against: the blueprint, and the blueprint
+/// folding, calling or raising far too often. A solution that only fits the
+/// blueprint shows up as a loss against one of the others.
+pub const OPPONENTS: [&str; 4] = ["blueprint", "folder", "caller", "raiser"];
+
+/// How much more often the biased opponents take their favourite action.
+const BIAS: f32 = 10.0;
+
 /// Scores of a solution in a [`Spot`]: big blinds, summed over the weights of
 /// all pairs of hands.
 #[derive(Clone, Copy, Debug, Default)]
 struct Score {
-    /// Per seat: winnings against the blueprint of playing the solution on
-    /// this street and the blueprint after it, minus the blueprint's own.
-    street: [f64; 2],
-    /// The same when the solution's own plan is followed to the end.
-    whole: [f64; 2],
-    /// Best responses to the whole plan and to the blueprint (river only).
+    /// Per opponent and seat: winnings of playing the solution on this street
+    /// and the blueprint after it, minus those of playing the blueprint.
+    gain: [[f64; 2]; OPPONENTS.len()],
+    /// Best responses to the whole solution and to the blueprint (river only).
     response: [f64; 2],
     /// Weight of all pairs of hands.
     pairs: f64,
 }
 
 impl Spot {
-    /// Score `whole`, a solution of this spot. Turn and river spots are
-    /// scored exactly, flop spots on `runouts` random runouts.
+    /// `solution` on this street, and the blueprint `base` after it.
+    fn then_blueprint(&self, solution: &Contender, base: &Contender) -> Contender {
+        let mut p = solution.profile.p.clone();
+        for (d, b) in solution.tree.decisions.iter().zip(&base.tree.decisions) {
+            if d.street as usize > self.root.street() {
+                let size = d.n as usize * base.tree.buckets[d.street as usize] as usize;
+                p[d.offset..d.offset + size].copy_from_slice(&base.profile.p[b.offset..b.offset + size]);
+            }
+        }
+        Contender { tree: solution.tree.clone(), cards: solution.cards.clone(), profile: Profile { p } }
+    }
+
+    /// The blueprint `base` with a taste for one kind of action:
+    /// 0 fold, 1 check or call, 2 raise.
+    fn biased(&self, bp: &Blueprint, base: &Contender, kind: usize) -> Contender {
+        let mut p = base.profile.p.clone();
+        for d in &base.tree.decisions {
+            let width = base.tree.buckets[d.street as usize] as usize;
+            let list = &bp.config.actions.streets[d.street as usize];
+            let favourite: Vec<bool> = (0..d.n as usize)
+                .map(|k| {
+                    let action = list[base.tree.indices[d.first_child as usize + k] as usize];
+                    kind == match action {
+                        AbstractAction::Fold => 0,
+                        AbstractAction::CheckCall => 1,
+                        _ => 2,
+                    }
+                })
+                .collect();
+            for b in 0..width {
+                let at = |k: usize| d.offset + k * width + b;
+                favourite.iter().enumerate().filter(|(_, &f)| f).for_each(|(k, _)| p[at(k)] *= BIAS);
+                let total: f32 = (0..d.n as usize).map(|k| p[at(k)]).sum();
+                (0..d.n as usize).for_each(|k| p[at(k)] /= total.max(1e-9));
+            }
+        }
+        Contender { tree: base.tree.clone(), cards: base.cards.clone(), profile: Profile { p } }
+    }
+
+    /// Score `whole`, a solution of this spot. Turn and river spots are scored
+    /// exactly, flop spots on `runouts` random runouts. Also returns the
+    /// blueprint for this spot.
     fn score(
         &self,
         bp: &Blueprint,
@@ -731,17 +798,9 @@ impl Spot {
     ) -> Result<(Score, Contender), String> {
         let street = self.root.street();
         let base = bp.below(&self.root, self.seq)?;
-        let mut found = Contender {
-            tree: whole.tree.clone(),
-            cards: whole.cards.clone(),
-            profile: Profile { p: whole.profile.p.clone() },
-        };
-        for (d, x) in whole.tree.decisions.iter().zip(&base.tree.decisions) {
-            if d.street as usize > street {
-                let size = d.n as usize * whole.tree.buckets[d.street as usize] as usize;
-                found.profile.p[d.offset..d.offset + size].copy_from_slice(&base.profile.p[x.offset..x.offset + size]);
-            }
-        }
+        let found = self.then_blueprint(whole, &base);
+        let others: Vec<Contender> = (0..OPPONENTS.len() - 1).map(|k| self.biased(bp, &base, k)).collect();
+        let opponents: Vec<&Contender> = std::iter::once(&base).chain(&others).collect();
         let live: Vec<Card> = (0..52).filter(|c| !self.board.contains(c)).collect();
         let mut full = [0; 5];
         full[..self.board.len()].copy_from_slice(&self.board);
@@ -782,10 +841,8 @@ impl Spot {
                     }
                     weigh(&w.out)
                 };
-                let own = play(&base, &base, false);
-                part.street[seat] = play(&found, &base, false) - own;
-                if street > 1 {
-                    part.whole[seat] = play(whole, &base, false) - own;
+                for (gain, o) in part.gain.iter_mut().zip(&opponents) {
+                    gain[seat] = play(&found, o, false) - play(&base, o, false);
                 }
                 if street == 3 {
                     part.response[0] += play(whole, whole, true) / 2.0;
@@ -793,10 +850,11 @@ impl Spot {
                 }
             }
             let mut t = total.lock().unwrap();
-            for i in 0..2 {
-                t.street[i] += part.street[i] / fit;
-                t.whole[i] += part.whole[i] / fit;
-                t.response[i] += part.response[i] / fit;
+            for (x, y) in t.gain.iter_mut().flatten().zip(part.gain.iter().flatten()) {
+                *x += y / fit;
+            }
+            for (x, y) in t.response.iter_mut().zip(part.response) {
+                *x += y / fit;
             }
             t.pairs += part.pairs / fit;
         });
@@ -808,13 +866,10 @@ impl Spot {
 #[derive(Clone, Copy, Debug)]
 pub struct GainSample {
     pub pot: f64,
-    /// What playing the searched strategy on this street and the blueprint
-    /// after it wins against the blueprint, minus what the blueprint wins
-    /// against itself.
-    pub gain: f64,
-    /// The same when the solution's own plan is followed to the end (turn
-    /// and river).
-    pub gain_whole: f64,
+    /// Against each of [`OPPONENTS`]: what playing the searched strategy on
+    /// this street and the blueprint after it wins, minus what playing the
+    /// blueprint throughout wins.
+    pub gain: [f64; OPPONENTS.len()],
     /// What best responses win in the spot, averaged over both seats, against
     /// the solution's own plan and against the blueprint (turn and river).
     pub exploit_search: f64,
@@ -910,15 +965,13 @@ pub fn search_gain(
 
     let whole = game.contender();
     let (score, base) = spot.score(bp, &whole, runouts, options.threads, &mut rng)?;
-    let mean = |x: [f64; 2]| (x[0] + x[1]) / 2.0 / score.pairs;
     let response = match street {
         2 => [&whole, &base].map(|x| turn_exploitability(x, &spot.board, &spot.ranges, options.threads) / 2.0),
         _ => score.response,
     };
     Ok(GainSample {
         pot: spot.root.pot() as f64 / spot.root.big_blind() as f64,
-        gain: mean(score.street),
-        gain_whole: mean(score.whole),
+        gain: score.gain.map(|x| (x[0] + x[1]) / 2.0 / score.pairs),
         exploit_search: response[0] / score.pairs,
         exploit_blueprint: response[1] / score.pairs,
         iterations: game.iterations,
@@ -927,8 +980,9 @@ pub fn search_gain(
     })
 }
 
-/// What a [`Searcher`] in `seat` gains over the blueprint in one dealt hand
-/// against a blueprint opponent, in big blinds, by street (index 0 unused).
+/// What a [`Searcher`] in `seat` gains over the blueprint in one dealt hand,
+/// in big blinds, against each of [`OPPONENTS`] by street (index 0 unused).
+/// The hands leading to a street are those of a blueprint opponent.
 ///
 /// The hand is played by whole ranges. At the start of every street the
 /// searcher solves it as it would at the table, with the ranges it believes
@@ -945,11 +999,11 @@ pub fn search_hand(
     runouts: usize,
     branches: [usize; 4],
     seed: u64,
-) -> Result<[f64; 4], String> {
+) -> Result<[[f64; 4]; OPPONENTS.len()], String> {
     let deck: Vec<Card> = (0..52).collect();
     let state = GameState::new_hand(&searcher.blueprint.config.game, 0, &deck).map_err(|e| e.to_string())?;
     let rng = Rng::new(seed.wrapping_mul(0xD6E8_FEB8_6659_FD93) ^ 0x3A_7C15);
-    let mut m = MeasuredHand { searcher, seat, runouts, branches, rng, gains: [0.0; 4] };
+    let mut m = MeasuredHand { searcher, seat, runouts, branches, rng, gains: Default::default() };
     let spot = Spot { root: state, seq: Seq::EMPTY, board: Vec::new(), ranges: [vec![1.0; HANDS], vec![1.0; HANDS]] };
     m.street(spot, None, 1.0)?;
     Ok(m.gains)
@@ -961,7 +1015,7 @@ struct MeasuredHand<'a> {
     runouts: usize,
     branches: [usize; 4],
     rng: Rng,
-    gains: [f64; 4],
+    gains: [[f64; 4]; OPPONENTS.len()],
 }
 
 impl MeasuredHand<'_> {
@@ -980,7 +1034,9 @@ impl MeasuredHand<'_> {
             // All pairs of hands: C(52, 2) * C(50, 2), of which this many
             // fit the board; the others would have been dealt another one.
             let fitting = (HANDS * 1225) as f64 * FIT[street];
-            self.gains[street] += weight * score.street[self.seat as usize] / fitting;
+            for (total, gain) in self.gains.iter_mut().zip(score.gain) {
+                total[street] += weight * gain[self.seat as usize] / fitting;
+            }
             solved = Some(game);
         }
         for _ in 0..self.branches[street] {
@@ -1135,7 +1191,7 @@ mod tests {
         for street in 1..4 {
             let s = search_gain(&bp, street, &o, 4, 1).unwrap();
             assert_eq!(s.iterations, 0);
-            assert!(s.gain.abs() < 1e-4, "street {street}: {s:?}");
+            assert!(s.gain.iter().all(|x| x.abs() < 1e-4), "street {street}: {s:?}");
         }
     }
 
@@ -1206,6 +1262,31 @@ mod tests {
         // Checking behind and asking again on the same street continues.
         assert!(s.decide(&turn, &board[..4]).unwrap().reused);
         assert!(s.decide(&state(2_000, 0, &[]), &[]).is_err(), "preflop is not searched");
+    }
+
+    #[test]
+    fn unforeseen_bets_get_a_trained_answer() {
+        // A bet the solver would never make has no weight in its solution.
+        // The answer to it must still be worked out, on every street and with
+        // very few iterations, and not stay at a uniform guess.
+        let board = cards_from_str("AhKd7c2s9h").unwrap();
+        let (check, bet) = (Action::check_call(), Action::raise_to);
+        let mut s = Searcher::new(blueprint(3_000), options(40));
+        for street in 1..4usize {
+            let mut line = vec![check; 2 * street];
+            for (first, known) in [(137, false), (200, true)] {
+                line.truncate(2 * street);
+                line.push(bet(first));
+                s.new_hand();
+                let r = s.decide(&state(2_000, 0, &line), &board[..street + 2]).unwrap();
+                let p = |h: &str, a: usize| r.probs[a * HANDS + hand(h)];
+                let last = r.actions.len - 1;
+                assert_eq!(r.actions.action[last], bet(1_900), "all-in is an option");
+                assert!(p("AsAc", 0) < 0.02, "street {street}, known {known}: folds aces {}", p("AsAc", 0));
+                let shove: f32 = ["4d3d", "5s3c", "6s4c", "8d3s"].iter().map(|h| p(h, last)).sum::<f32>() / 4.0;
+                assert!(shove < 0.1, "street {street}, known {known}: shoves junk {shove}");
+            }
+        }
     }
 
     #[test]

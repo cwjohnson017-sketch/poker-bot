@@ -136,6 +136,24 @@ def test_known_bets_continue_the_solve_and_odd_ones_rebuild_it(strategy):
     assert not odd["reused"] and odd["decisions"] > first["decisions"]
 
 
+def test_unknown_bet_sizes_get_a_real_answer(strategy):
+    """A solution that never makes the observed bet must still have worked out
+    the reply to it. It used to stay uniform: aces folded a quarter of the
+    time and junk went all-in as often."""
+    from pokerbot.env.cards import card_from_str
+
+    cards = {n: card_from_str(n) for n in ["Ah", "Kd", "7c", "2s", "As", "Ac", "4d", "3d"]}
+    s = pe.GameState.new_hand(game(2000), 0, list(range(52)))
+    for _ in range(4):
+        s = s.child(pe.Action.check_call())
+    searcher = pe.Searcher(pe.BlueprintStrategy(strategy), [0.05] * 3, threads=1)
+    board = [cards[c] for c in ("Ah", "Kd", "7c", "2s")]
+    holes = [[cards["As"], cards["Ac"]], [cards["4d"], cards["3d"]]]
+    actions, (aces, junk), _ = searcher.decide(s.child(pe.Action.raise_to(137)), board, holes)
+    assert actions[0].kind == 0 and aces[0] < 0.02
+    assert actions[-1].amount == 1900 and junk[-1] < 0.15
+
+
 def test_falls_back_to_the_blueprint_on_errors(strategy, monkeypatch):
     agent = make_agent(f"search:blueprint:{strategy}", config={**FAST, "fallback_on_error": True})
 
