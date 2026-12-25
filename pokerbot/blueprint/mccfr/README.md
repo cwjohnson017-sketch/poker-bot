@@ -285,6 +285,11 @@ that infoset: abstract list order, after de-duplication. Readers are
 `poker_engine.BlueprintStrategy(path)` (binary search, used by the agent) and
 `pokerbot.blueprint.mccfr.read_strategy(path)` (numpy).
 
+**Moving a strategy.** A strategy is only usable with the bucket tables it was
+trained with. The loader looks for them next to the strategy file first, then
+at their paths during training. To take a trained bot elsewhere, copy
+`strategy.bin`, `flop.npy`, `turn.npy` and `river.npy` into one directory.
+
 ## Abstractions
 
 **Actions.** Each street has a list of `fold`, `check_call`,

@@ -149,7 +149,14 @@ Agent specs are parsed by `pokerbot/agents/registry.py`: `always_call`,
 every deal twice with the same cards, once from each seat. Results are in milli-big-blinds per hand. The confidence
 interval comes from bootstrapping over deals.
 
-To play against a bot yourself over the socket protocol:
+To play against the trained bot yourself (blinds 50/100, 10,000 chips each hand;
+another `--seed` deals other cards):
+
+```bash
+python scripts/play_match.py --a human --b search:blueprint:runs/mccfr_hunl/strategy.bin --hands 50 --seed 1
+```
+
+The same over the socket protocol:
 
 ```bash
 python scripts/serve_match.py --seat0 remote --seat1 equity --hands 50

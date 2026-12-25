@@ -44,8 +44,8 @@ mccfr:
   cards:
     buckets: [169, 500, 500, 500]
     # Written by scripts/build_buckets.py (paths relative to the repo root).
-    # Playing the blueprint needs the same files, so do not rebuild them under
-    # a trained one.
+    # Playing the blueprint needs the same files: do not rebuild them under a
+    # trained one, or keep copies next to its strategy file.
     tables: {preflop: null,
              flop: data/abstraction/buckets_hunl/flop.npy,
              turn: data/abstraction/buckets_hunl/turn.npy,

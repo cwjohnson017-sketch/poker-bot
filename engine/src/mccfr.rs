@@ -43,6 +43,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -1315,13 +1316,40 @@ enum Store {
     Tree { tree: Box<BettingTree>, nodes: HashMap<u128, u32>, infosets: u64, probs: Vec<u8> },
 }
 
+/// Point the tables of `cards` to the files of the same name in `dir` where
+/// those exist. Returns whether a path changed.
+fn locate_tables(cards: &mut CardAbstractionSpec, dir: &Path) -> Result<bool, String> {
+    let mut changed = false;
+    for table in cards.tables.iter_mut().flatten() {
+        // The path may come from another operating system.
+        let name = table.rsplit(['/', '\\']).next().unwrap_or(table);
+        let near = dir.join(name);
+        if near.is_file() {
+            let near = near.to_string_lossy().into_owned();
+            changed |= *table != near;
+            *table = near;
+        } else if !Path::new(table).is_file() {
+            return Err(format!(
+                "bucket table {name} not found: put the tables this strategy was trained with next to it \
+                 (they were at {table} during training)"
+            ));
+        }
+    }
+    Ok(changed)
+}
+
 impl BlueprintStrategy {
+    /// Load a strategy file. The bucket tables it was trained with are taken
+    /// from the strategy file's own directory when they are there (by file
+    /// name), else from where they were during training. So a strategy can be
+    /// moved together with its tables.
     pub fn load(path: &str) -> Result<BlueprintStrategy, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-        Self::from_bytes(&bytes).map_err(|e| format!("{path}: {e}"))
+        let dir = Path::new(path).parent().unwrap_or(Path::new(""));
+        Self::from_bytes(&bytes, dir).map_err(|e| format!("{path}: {e}"))
     }
 
-    fn from_bytes(bytes: &[u8]) -> Result<BlueprintStrategy, String> {
+    fn from_bytes(bytes: &[u8], dir: &Path) -> Result<BlueprintStrategy, String> {
         let mut r = ByteReader::new(bytes);
         let magic = r.take(8)?;
         let compact = magic == COMPACT_MAGIC;
@@ -1332,8 +1360,11 @@ impl BlueprintStrategy {
         if version != FORMAT_VERSION {
             return Err(format!("unsupported strategy version {version}"));
         }
-        let config = SolverConfig::read_bin(&mut ByteReader::new(r.bytes()?))?;
-        let config_json = String::from_utf8(r.bytes()?.to_vec()).map_err(|_| "bad json")?;
+        let mut config = SolverConfig::read_bin(&mut ByteReader::new(r.bytes()?))?;
+        let mut config_json = String::from_utf8(r.bytes()?.to_vec()).map_err(|_| "bad json")?;
+        if locate_tables(&mut config.cards, dir)? {
+            config_json = config.to_json();
+        }
         let meta = String::from_utf8(r.bytes()?.to_vec()).map_err(|_| "bad meta")?;
         while !r.pos.is_multiple_of(8) {
             r.u8()?;

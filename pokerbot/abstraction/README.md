@@ -209,9 +209,9 @@ validates their length and range when it loads them.
 few seconds on tiny generated tables. It checks that every infoset's bucket
 is in range and that the solver's bucket equals `table[canonical_index]`.
 Checkpoints and strategy files store the tables' absolute paths and load
-them again. `BlueprintAgent` therefore needs the same files at the same
-place at play time, so do not move or rebuild them under a trained
-blueprint.
+them again; a strategy file prefers tables that lie next to it. Either way
+playing a blueprint needs the very tables it was trained with, so do not
+rebuild them under it.
 
 ### Build time
 
