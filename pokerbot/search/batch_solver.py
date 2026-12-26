@@ -63,6 +63,7 @@ discounts and the strategy weight are device scalars).
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -452,7 +453,7 @@ class BatchRiverSolver:
             R += inst
         reach = self.reach.index_select(0, g.src_par).unsqueeze(1)
         self._view(self.strat_sum, g).addcmul_(reach.mul_(w), sig)
-        if self.cfg.algorithm == "cfr+":
+        if self.cfg.regret_floor or self.cfg.algorithm == "cfr+":
             R.clamp_(min=0)
         torch.clamp(R, min=0, out=sig)
         tot = sig.sum(1, keepdim=True)
@@ -513,6 +514,22 @@ class BatchRiverSolver:
         self.iterations_done += int(iterations)
         self.solve_time += dt
         return {"iterations": int(iterations), "seconds": dt}
+
+    @torch.no_grad()
+    def solve_to(self, tolerance: float, max_iterations: int, first: int = 60) -> dict:
+        """Iterate until the instances' mean exploitability is at most ``tolerance``
+        (pot units), or for ``max_iterations`` in all. It is checked after ``first``
+        iterations and then at every 1.4 times as many: a check costs about three
+        iterations, so all of them together stay near 5%."""
+        done, target, seconds = 0, int(first), 0.0
+        while True:
+            n = min(target, int(max_iterations)) - done
+            seconds += self.solve(n)["seconds"]
+            done += n
+            ex = float(self.exploitability()["exploitability"].mean()) / self.pot
+            if ex <= tolerance or done >= max_iterations:
+                return {"iterations": done, "seconds": seconds, "exploitability": ex}
+            target = math.ceil(1.4 * target)
 
     # -- results ------------------------------------------------------------
 

@@ -5,6 +5,12 @@ with BatchRiverSolver (see pokerbot/search/value_data.py and docs/value_net.md).
 python scripts/gen_value_data.py --blueprint runs/dcfr4_distilled_v2 --out data/value_river \
     --samples 20000 --mix 0.5,0.25,0.25 --iterations 400 --batch 512 --seed 0 [--resume]
 
+Stopping at an accuracy instead of an iteration count (small pots need several
+times as many iterations as large ones; --iterations is then the cap):
+
+python scripts/gen_value_data.py --blueprint runs/dcfr4_distilled_v2 --out data/value_river \
+    --samples 20000 --tolerance 0.0015 --iterations 1500
+
 Writes one shard per --shard-size samples plus meta.json. Safe to run detached
 for hours: logs are flushed per shard, shards are written atomically, and
 --resume skips the shards that exist (each shard is seeded from (seed, index)).
@@ -38,6 +44,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--samples", type=int, required=True)
     ap.add_argument("--mix", type=_floats, default=d.mix, help="self-play,perturbed,random")
     ap.add_argument("--iterations", type=int, default=d.iterations, help="DCFR iterations")
+    ap.add_argument(
+        "--tolerance",
+        type=float,
+        default=d.tolerance,
+        help="stop each batch at this mean exploitability in pots (0: run every iteration)",
+    )
+    ap.add_argument(
+        "--regret-floor",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="drop negative regrets (solver.regret_floor); default: with --tolerance",
+    )
     ap.add_argument("--batch", type=int, default=d.batch, help="instances per solve")
     ap.add_argument("--seed", type=int, default=d.seed)
     ap.add_argument("--shard-size", type=int, default=d.shard_size)
@@ -47,10 +65,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--resume", action="store_true", help="continue an existing output dir")
     args = ap.parse_args(argv)
+    floor = args.tolerance > 0 if args.regret_floor is None else args.regret_floor
     cfg = GenConfig(
         samples=args.samples,
         mix=args.mix,
         iterations=args.iterations,
+        tolerance=args.tolerance,
+        solver={"regret_floor": True} if floor else {},
         batch=args.batch,
         seed=args.seed,
         shard_size=args.shard_size,

@@ -1,5 +1,8 @@
 """River-root state sampler and range generators for the leaf value net."""
 
+import json
+from dataclasses import replace
+
 import pytest
 import torch
 
@@ -406,6 +409,34 @@ def test_generate_shards_and_resume(fake_solver, tmp_path):
     cfg2 = GenConfig(samples=20, shard_size=8, batch=4, iterations=10, seed=3, n_envs=16)
     with pytest.raises(ValueError, match="iterations"):
         generate(bp, tmp_path, cfg2, device="cpu", resume=True, log=None)
+    # a directory from before the tolerance and solver options still resumes
+    path = tmp_path / "meta.json"
+    old = json.loads(path.read_text())
+    assert old["config"].pop("tolerance") == 0.0 and old["config"].pop("solver") == {}
+    path.write_text(json.dumps(old))
+    generate(bp, tmp_path, cfg, device="cpu", resume=True, log=None)
+    cfg3 = replace(cfg, tolerance=0.002)
+    with pytest.raises(ValueError, match="tolerance"):
+        generate(bp, tmp_path, cfg3, device="cpu", resume=True, log=None)
+
+
+def test_solve_batch_to_a_tolerance():
+    from pokerbot.engine_select import get_engine
+    from pokerbot.search.solver import SolverConfig
+    from pokerbot.search.value_data import solve_states
+
+    config = get_engine().GameConfig(
+        num_players=2, stacks=[10000, 10000], small_blind=50, big_blind=100
+    )
+    st = vrg.random_states(4, torch.Generator().manual_seed(0))
+    st["c"] = torch.tensor([3000, 300, 3000, 300])
+    counts: list[int] = []
+    cfg = SolverConfig(regret_floor=True)
+    rows = solve_states(
+        st, DEFAULT_SPEC, config, 400, 2, "cpu", cfg, tolerance=0.004, counts=counts
+    )
+    assert float(rows["exploit"].mean()) <= 0.0041
+    assert len(counts) == 2 and counts[0] > counts[1]  # small pots take longer
 
 
 def test_solve_batch_with_the_real_solver():

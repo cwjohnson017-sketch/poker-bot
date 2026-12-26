@@ -181,8 +181,7 @@ def test_river_roots_below_turn_end_leaves_match_the_showdown_tree(safe):
     assert card_value_provider(sol_full, full) is None
     sigma, missing = map_sigma(sol_full, sol_0)
     assert missing == 0
-    sol_0.strat_sum.copy_(sigma)
-    sol_0.sigma.copy_(sigma)
+    sol_0.set_strategy(torch.arange(sol_0.Dn), sigma, average=True)
     torch.testing.assert_close(sol_0.average_strategy(), sigma, rtol=0, atol=1e-12)
     if safe:
         sol_0.g_enter = sol_full.g_enter.clone()

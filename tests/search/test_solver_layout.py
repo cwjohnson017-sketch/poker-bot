@@ -208,6 +208,25 @@ def test_both_allin_modes_match_the_reference(mode):
     _queries_match(new, ref)
 
 
+@pytest.mark.parametrize("floor", [False, True])
+def test_iterations_as_a_cuda_graph_replays_them(floor):
+    """What a replay does, without CUDA: the DCFR factors come from the device
+    scalar ``t``, and every iteration starts from the reaches the last one left."""
+    cfg = SolverConfig(dtype="float64", regret_floor=floor)
+    (eager, _), (graph, _) = (_pair("turn, net leaves", cfg, gadget=True) for _ in range(2))
+    eager.solve(9)
+    graph.solve(3)
+    assert graph._stale == [False, True]
+    for t in range(4, 10):
+        graph.t = t
+        graph._dc = graph._dcfr_factors_dev(torch.tensor(float(t), dtype=torch.float64))
+        for i in (0, 1):
+            graph._update(i)
+        assert graph._stale == [False, True]
+    for k in ("_regret", "_strat", "_sigma", "g_regret", "g_enter"):
+        assert _close(getattr(graph, k), getattr(eager, k)), k
+
+
 def test_free_running_solve_is_as_exploitable_as_the_reference():
     """Without the state sync, in float32: ties may break differently, the quality
     of the solution may not."""

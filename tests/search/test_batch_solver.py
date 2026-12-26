@@ -195,3 +195,42 @@ def test_rejects_trees_with_chance_nodes():
     turn = build_tree(cfg, 1, [2, 7, 19, 33], s.history, TreeConfig(spec=SPEC))
     with pytest.raises(ValueError, match="river tree"):
         BatchRiverSolver(turn, [[2, 7, 19, 33, 48]], _ranges([[2, 7, 19, 33, 48]], 0))
+
+
+def test_solve_to_stops_at_the_tolerance():
+    _, cfg = _config()
+    tree = river_tree(cfg, C_CHIPS, SPEC)
+    ranges = _ranges(BOARDS, 1)
+    sc = SolverConfig(dtype="float64", regret_floor=True)
+
+    def error(s):
+        return float(s.exploitability()["exploitability"].mean()) / s.pot
+
+    s = BatchRiverSolver(tree, BOARDS, ranges, sc)
+    info = s.solve_to(0.004, 2000, first=10)
+    assert 10 < info["iterations"] < 2000 and s.iterations_done == info["iterations"]
+    assert info["exploitability"] == pytest.approx(error(s)) and error(s) <= 0.004
+    # the checks do not disturb the solve
+    plain = BatchRiverSolver(tree, BOARDS, ranges, sc)
+    plain.solve(info["iterations"])
+    assert error(plain) == pytest.approx(error(s), rel=1e-6)
+    capped = BatchRiverSolver(tree, BOARDS, ranges, sc).solve_to(0.0, 25, first=10)
+    assert capped["iterations"] == 25
+
+
+def test_regret_floor_matches_range_solver_and_converges_faster():
+    _, cfg = _config()
+    tree = river_tree(cfg, C_CHIPS, SPEC)
+    ranges = _ranges(BOARDS, 1)
+    ex = {}
+    for floor in (False, True):
+        sc = SolverConfig(dtype="float64", regret_floor=floor)
+        batch = BatchRiverSolver(tree, BOARDS, ranges, sc)
+        batch.solve(60)
+        ex[floor] = batch.exploitability()["exploitability"]
+        for b, board in enumerate(BOARDS):
+            rs = RangeSolver(_range_tree(board), ranges[b], sc)
+            rs.solve(60)
+            assert rs.exploitability()["exploitability"] == pytest.approx(float(ex[floor][b]), 1e-4)
+            assert (float(rs.regret.min()) == 0) == floor
+    assert float(ex[True].mean()) < float(ex[False].mean())

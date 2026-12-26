@@ -43,6 +43,7 @@ from pokerbot.search.leaf_recorder import (  # noqa: E402
     RecordingLeafProvider,
     river_states,
 )
+from pokerbot.search.solver import SolverConfig  # noqa: E402
 from pokerbot.search.value_data import shard_name, solve_states, write_atomic  # noqa: E402
 
 SOURCE_ONPOLICY = 3  # turn-end leaves of flop searches
@@ -81,6 +82,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--min-mass", type=float, default=1e-5)
     ap.add_argument("--rivers-per-state", type=int, default=2)
     ap.add_argument("--iterations", type=int, default=300)
+    ap.add_argument(
+        "--tolerance",
+        type=float,
+        default=0.0,
+        help="stop each batch at this mean exploitability in pots, with negative regrets "
+        "dropped; --iterations is then the cap (0: run every iteration)",
+    )
     ap.add_argument("--batch", type=int, default=512)
     ap.add_argument("--shard-size", type=int, default=4096)
     ap.add_argument("--seed", type=int, default=0)
@@ -153,7 +161,16 @@ def main(argv: list[str] | None = None) -> int:
         path = out / shard_name(k)
         part = {key: v[s : s + args.shard_size] for key, v in states.items()}
         # batches at their median c: on-policy states keep the pots the search had
-        rows = solve_states(part, bp.spec, cfg, args.iterations, args.batch, dev)
+        rows = solve_states(
+            part,
+            bp.spec,
+            cfg,
+            args.iterations,
+            args.batch,
+            dev,
+            SolverConfig(regret_floor=True) if args.tolerance > 0 else None,
+            tolerance=args.tolerance,
+        )
         write_atomic(path, rows)
         ex = rows["exploit"].float()
         meta["shards"][path.name] = {

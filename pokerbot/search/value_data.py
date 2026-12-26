@@ -14,7 +14,10 @@ Pipeline per shard (``scripts/gen_value_data.py``):
 3. **Solve** (:func:`solve_batch`): ``BatchRiverSolver`` on the river-root
    tree of the blueprint's action spec, then the best-response values of each
    player against the other's average strategy, per unit of opponent mass and
-   pot.
+   pot. With a ``tolerance`` every batch runs until its mean exploitability is
+   that low (``iterations`` is then the most it may take) instead of for a fixed
+   count: at 300 iterations the targets of small pots with deep stacks are about
+   ten times further from converged than those of large pots.
 
 Shard format: a directory of ``shard_XXXXX.pt`` files, each a ``torch.save``
 of a dict (``n`` samples, shuffled):
@@ -74,6 +77,7 @@ class GenConfig:
     samples: int = 20_000
     mix: tuple[float, float, float] = (0.5, 0.25, 0.25)  # self-play, perturbed, random
     iterations: int = 400
+    tolerance: float = 0.0  # stop a batch at this mean exploitability (pot units); 0 = never
     batch: int = 512
     seed: int = 0
     shard_size: int = 4096
@@ -96,7 +100,18 @@ class GenConfig:
 
 
 # fields that must match when a run is resumed (samples may grow)
-RESUME_KEYS = ("mix", "iterations", "batch", "seed", "shard_size", "explore", "n_envs", "c_range")
+RESUME_KEYS = (
+    "mix",
+    "iterations",
+    "tolerance",
+    "solver",
+    "batch",
+    "seed",
+    "shard_size",
+    "explore",
+    "n_envs",
+    "c_range",
+)
 
 
 def shard_seeds(seed: int, shard: int) -> list[int]:
@@ -231,13 +246,17 @@ def solve_batch(
     device: torch.device | str = "cuda",
     solver_cfg: Any = None,
     tree: Any = None,
+    tolerance: float = 0.0,
+    counts: list[int] | None = None,
 ) -> dict[str, torch.Tensor]:
     """Solve one batch at ``c`` and return its rows in the shard format (CPU).
 
     ``states_batch`` holds ``boards [B, 5]``, ``ranges [B, 2, 1326]`` in
     ``(OOP, IP)`` order and optionally ``source``. The tree is the river-root
     tree with the button in seat 1, so seat order is ``(OOP, IP)``. ``tree``
-    reuses a tree built for this ``c``.
+    reuses a tree built for this ``c``. ``tolerance`` > 0 stops at that mean
+    exploitability (pot units), after ``iterations`` at the latest. The number of
+    iterations is appended to ``counts``.
     """
     from .batch_solver import BatchRiverSolver, river_tree
 
@@ -250,7 +269,13 @@ def solve_batch(
     ranges = quantise_ranges(states_batch["ranges"].to(dev))
     B = boards.shape[0]
     solver = BatchRiverSolver(tree, boards, ranges, solver_cfg, device=dev)
-    solver.solve(int(iterations))
+    n = int(iterations)
+    if tolerance > 0:
+        n = solver.solve_to(tolerance, n)["iterations"]
+    else:
+        solver.solve(n)
+    if counts is not None:
+        counts.append(n)
     valid = vr.board_valid(boards)
     pot = 2.0 * c
     targets = []
@@ -317,9 +342,12 @@ def solve_states(
     solver_cfg: Any = None,
     trees: TreeCache | None = None,
     generator: torch.Generator | None = None,
+    tolerance: float = 0.0,
+    counts: list[int] | None = None,
 ) -> dict[str, torch.Tensor]:
     """Solve all ``states`` in ``c``-sorted batches (see :func:`make_batches`
-    for ``generator``); rows in the input order."""
+    for ``generator``, :func:`solve_batch` for ``tolerance`` and ``counts``); rows
+    in the input order."""
     game = vr._game(game_config)
     start = int(game["stacks"][0])
     n = states["c"].shape[0]
@@ -328,7 +356,16 @@ def solve_states(
     for idx, c in batches:
         tree = trees.get(c) if trees is not None else None
         rows = solve_batch(
-            take(states, idx), c, spec, game_config, iterations, device, solver_cfg, tree
+            take(states, idx),
+            c,
+            spec,
+            game_config,
+            iterations,
+            device,
+            solver_cfg,
+            tree,
+            tolerance,
+            counts,
         )
         if not out:
             out = {k: torch.empty((n, *v.shape[1:]), dtype=v.dtype) for k, v in rows.items()}
@@ -360,7 +397,7 @@ def exploit_summary(exploit: torch.Tensor) -> dict[str, float]:
 
 
 def _check_resume(meta: dict[str, Any], cfg: GenConfig, spec: dict[str, Any]) -> None:
-    old = meta.get("config", {})
+    old = {"tolerance": 0.0, "solver": {}, **meta.get("config", {})}  # runs before those options
     new = cfg.to_dict()
     bad = [k for k in RESUME_KEYS if old.get(k) != new.get(k)]
     if meta.get("spec") != spec:
@@ -447,8 +484,19 @@ def generate(
         )
         t1 = time.time()
         c_gen = torch.Generator().manual_seed(seeds[2] + 1)
+        counts: list[int] = []
         rows = solve_states(
-            states, spec, engine_cfg, cfg.iterations, cfg.batch, dev, solver_cfg, trees, c_gen
+            states,
+            spec,
+            engine_cfg,
+            cfg.iterations,
+            cfg.batch,
+            dev,
+            solver_cfg,
+            trees,
+            c_gen,
+            cfg.tolerance,
+            counts,
         )
         if dev.type == "cuda":
             torch.cuda.synchronize(dev)
@@ -468,6 +516,7 @@ def generate(
             "states_s": t1 - t0,
             "solve_s": t2 - t1,
             **ex,
+            "iterations": counts,  # per batch, smallest pots first
             "c_median": c_med,
             "selfplay": {
                 key: (round(v, 3) if isinstance(v, float) else v) for key, v in sp_stats.items()
