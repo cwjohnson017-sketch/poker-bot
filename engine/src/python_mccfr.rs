@@ -2,21 +2,24 @@
 //! solver: `ActionAbstraction`, `CardAbstraction`, `Trainer`,
 //! `BlueprintStrategy` and helper functions.
 
-use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
+use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyKeyboardInterrupt, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 
 use crate::abstraction::{
     pseudo_harmonic as ph, raise_fraction, AbstractAction, ActionAbstraction, ActionList, Bucketer, CardAbstraction,
-    CardAbstractionSpec,
+    CardAbstractionSpec, When,
 };
+use crate::boards::{hand_index, HANDS};
 use crate::cards::{validate_cards, Card};
 use crate::game::{Action, GameConfig};
 use crate::isomorphism::{self, board_len, CANONICAL_SIZES};
 use crate::mccfr::{decode_key, make_key, BlueprintStrategy, Seq, SolverConfig, Trainer};
 use crate::python::{to_cards, PyAction, PyGameConfig, PyGameState};
+use crate::range_cfr::{self, Contender, RangeTrainer};
 use crate::sim::Rng;
+use crate::subgame::{Blueprint, SearchOptions, Searcher};
 
 fn verr(e: impl ToString) -> PyErr {
     PyValueError::new_err(e.to_string())
@@ -59,35 +62,50 @@ fn list_to_py<'py>(py: Python<'py>, l: &ActionList) -> PyResult<Vec<Bound<'py, P
 // Config parsing
 // ----------------------------------------------------------------------
 
-fn parse_action(obj: &Bound<'_, PyAny>) -> PyResult<AbstractAction> {
-    let (name, arg): (String, Option<f64>) = if let Ok(s) = obj.extract::<String>() {
-        (s, None)
+fn parse_action(obj: &Bound<'_, PyAny>) -> PyResult<(AbstractAction, When)> {
+    let (name, arg, cond): (String, Option<f64>, Option<String>) = if let Ok(s) = obj.extract::<String>() {
+        (s, None, None)
     } else {
         let items: Vec<Bound<'_, PyAny>> = obj.try_iter()?.collect::<PyResult<_>>()?;
-        if items.is_empty() {
-            return Err(verr("empty abstract action"));
+        if items.is_empty() || items.len() > 3 {
+            return Err(verr(format!("bad abstract action {obj}")));
         }
         let name: String = items[0].extract()?;
         let arg = if items.len() > 1 { Some(items[1].extract::<f64>()?) } else { None };
-        (name, arg)
+        let cond = if items.len() > 2 { Some(items[2].extract::<String>()?) } else { None };
+        (name, arg, cond)
     };
-    match (name.to_ascii_lowercase().as_str(), arg) {
-        ("fold" | "f", None) => Ok(AbstractAction::Fold),
-        ("check_call" | "call" | "check" | "c", None) => Ok(AbstractAction::CheckCall),
-        ("allin" | "all_in" | "all-in" | "a", None) => Ok(AbstractAction::AllIn),
-        ("raise" | "raise_pot" | "r", Some(f)) => Ok(AbstractAction::RaisePot(f)),
-        _ => Err(verr(format!(
-            "bad abstract action {obj}: use 'fold', 'check_call', 'allin' or ('raise', pot_fraction)"
-        ))),
+    let when = match cond.as_deref().map(|c| c.to_ascii_lowercase()) {
+        None => When::Any,
+        Some(c) if c == "open" => When::Open,
+        Some(c) if c == "reraise" => When::Reraise,
+        Some(c) => return Err(verr(format!("bad raise condition {c:?} in {obj}: use 'open' or 'reraise'"))),
+    };
+    let a = match (name.to_ascii_lowercase().as_str(), arg) {
+        ("fold" | "f", None) => AbstractAction::Fold,
+        ("check_call" | "call" | "check" | "c", None) => AbstractAction::CheckCall,
+        ("allin" | "all_in" | "all-in" | "a", None) => AbstractAction::AllIn,
+        ("raise" | "raise_pot" | "r", Some(f)) => AbstractAction::RaisePot(f),
+        _ => {
+            return Err(verr(format!(
+                "bad abstract action {obj}: use 'fold', 'check_call', 'allin' or ('raise', pot_fraction[, 'open'|'reraise'])"
+            )))
+        }
+    };
+    if when != When::Any && !matches!(a, AbstractAction::RaisePot(_)) {
+        return Err(verr(format!("only sized raises take an open/reraise condition: {obj}")));
     }
+    Ok((a, when))
 }
 
-fn action_to_py<'py>(py: Python<'py>, a: &AbstractAction) -> PyResult<Bound<'py, PyTuple>> {
-    match a {
-        AbstractAction::Fold => ("fold",).into_pyobject(py),
-        AbstractAction::CheckCall => ("check_call",).into_pyobject(py),
-        AbstractAction::RaisePot(f) => ("raise", *f).into_pyobject(py),
-        AbstractAction::AllIn => ("allin",).into_pyobject(py),
+fn action_to_py<'py>(py: Python<'py>, a: &AbstractAction, w: When) -> PyResult<Bound<'py, PyTuple>> {
+    match (a, w) {
+        (AbstractAction::Fold, _) => ("fold",).into_pyobject(py),
+        (AbstractAction::CheckCall, _) => ("check_call",).into_pyobject(py),
+        (AbstractAction::RaisePot(f), When::Any) => ("raise", *f).into_pyobject(py),
+        (AbstractAction::RaisePot(f), When::Open) => ("raise", *f, "open").into_pyobject(py),
+        (AbstractAction::RaisePot(f), When::Reraise) => ("raise", *f, "reraise").into_pyobject(py),
+        (AbstractAction::AllIn, _) => ("allin",).into_pyobject(py),
     }
 }
 
@@ -113,7 +131,14 @@ fn parse_action_abstraction(streets: Option<&Bound<'_, PyAny>>, max_raises: Opti
                 return Err(verr("need one action list per street (4)"));
             }
             for (s, l) in lists.iter().enumerate() {
-                a.streets[s] = l.try_iter()?.map(|x| parse_action(&x?)).collect::<PyResult<_>>()?;
+                let parsed: Vec<(AbstractAction, When)> =
+                    l.try_iter()?.map(|x| parse_action(&x?)).collect::<PyResult<_>>()?;
+                a.streets[s] = parsed.iter().map(|p| p.0).collect();
+                a.when[s] = if parsed.iter().all(|p| p.1 == When::Any) {
+                    Vec::new()
+                } else {
+                    parsed.iter().map(|p| p.1).collect()
+                };
             }
         }
     }
@@ -307,6 +332,26 @@ fn hand_strength(hole: Vec<i64>, board: Vec<i64>, samples: u32, seed: u64) -> Py
     Ok(crate::abstraction::hand_strength(h, &b, samples, &mut Rng::new(seed)))
 }
 
+type FeatureArrays<'py> = (Bound<'py, PyArray2<f32>>, Bound<'py, PyArray1<f32>>, Bound<'py, PyArray1<u32>>);
+
+/// Exact bucket features of every canonical class of `street` (1..=3):
+/// `(features [N, D], equity [N], weights [N])`, indexed by
+/// `canonical_index`. River: `D = 1`, the equity against a random hand.
+/// Flop and turn: `D = bins`, the histogram of river equities over every
+/// runout. `equity` is the mean equity and `weights` counts the raw hands of
+/// each class. Works board by board (see engine/src/boards.rs).
+#[pyfunction]
+#[pyo3(signature = (street, bins=10, threads=1))]
+fn equity_features<'py>(py: Python<'py>, street: usize, bins: usize, threads: usize) -> PyResult<FeatureArrays<'py>> {
+    if !(1..=3).contains(&street) || bins == 0 {
+        return Err(verr("equity_features needs street in 1..=3 and bins >= 1"));
+    }
+    let f = py.detach(|| crate::boards::equity_features(street, bins, threads));
+    let n = f.equity.len();
+    let features = PyArray1::from_vec(py, f.features).reshape([n, f.columns])?;
+    Ok((features, PyArray1::from_vec(py, f.equity), PyArray1::from_vec(py, f.weights)))
+}
+
 /// Infoset key from street, bucket and abstract betting sequence.
 #[pyfunction]
 fn make_infoset_key(street: usize, bucket: u32, sequence: Vec<u32>) -> PyResult<u128> {
@@ -352,7 +397,15 @@ impl PyActionAbstraction {
     /// The abstract action lists, as tuples.
     #[getter]
     fn streets<'py>(&self, py: Python<'py>) -> PyResult<Vec<Vec<Bound<'py, PyTuple>>>> {
-        self.inner.streets.iter().map(|l| l.iter().map(|a| action_to_py(py, a)).collect()).collect()
+        (0..4)
+            .map(|s| {
+                self.inner.streets[s]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| action_to_py(py, a, self.inner.when_at(s, i)))
+                    .collect()
+            })
+            .collect()
     }
 
     #[getter]
@@ -536,13 +589,53 @@ fn run_stats<'py>(py: Python<'py>, t: &Trainer, detailed: bool) -> PyResult<Boun
     Ok(d)
 }
 
-/// Resident set size of this process (Linux), else 0.
+/// Resident set size of this process (Linux; working set on Windows), else 0.
+#[cfg(not(windows))]
 fn rss_bytes() -> u64 {
     std::fs::read_to_string("/proc/self/statm")
         .ok()
         .and_then(|s| s.split_whitespace().nth(1).and_then(|x| x.parse::<u64>().ok()))
         .map(|pages| pages * 4096)
         .unwrap_or(0)
+}
+
+#[cfg(windows)]
+fn rss_bytes() -> u64 {
+    use std::ffi::c_void;
+
+    /// PROCESS_MEMORY_COUNTERS from psapi.h.
+    #[repr(C)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn K32GetProcessMemoryInfo(process: *mut c_void, counters: *mut ProcessMemoryCounters, cb: u32) -> i32;
+    }
+
+    let cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+    // SAFETY: the struct is plain integers, so zeroed is valid, and the call
+    // writes at most `cb` bytes into it.
+    unsafe {
+        let mut counters: ProcessMemoryCounters = std::mem::zeroed();
+        counters.cb = cb;
+        if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, cb) != 0 {
+            counters.working_set_size as u64
+        } else {
+            0
+        }
+    }
 }
 
 #[pymethods]
@@ -690,6 +783,220 @@ impl PyTrainer {
 }
 
 // ----------------------------------------------------------------------
+// RangeTrainer
+// ----------------------------------------------------------------------
+
+/// Range-based MCCFR trainer (see engine/src/range_cfr.rs): same config
+/// dict and methods as `Trainer`, and the same abstract game, but every
+/// traversal updates all hands on a sampled board at once. Uses
+/// `lcfr_discount_every` only as a switch (0 = no linear weighting),
+/// `lcfr_stop` as the iteration after which weights stop growing; the pruning
+/// options, `regret_floor` and `shards` do not apply. `threads` are used to prepare the bucket rows.
+#[pyclass(name = "RangeTrainer", module = "poker_engine", skip_from_py_object)]
+pub(crate) struct PyRangeTrainer {
+    inner: RangeTrainer,
+}
+
+fn range_stats<'py>(py: Python<'py>, t: &RangeTrainer, detailed: bool) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("iterations", t.iterations())?;
+    d.set_item("nodes", t.nodes())?;
+    d.set_item("infosets", t.tree().infosets)?;
+    d.set_item("table_bytes", t.memory_bytes())?;
+    d.set_item("rss_bytes", rss_bytes())?;
+    d.set_item("seconds_total", t.total_seconds)?;
+    let r = t.last_run;
+    d.set_item("last_run_iterations", r.iterations)?;
+    d.set_item("last_run_seconds", r.seconds)?;
+    let rate = |x: u64| if r.seconds > 0.0 { x as f64 / r.seconds } else { 0.0 };
+    d.set_item("nodes_per_second", rate(r.nodes))?;
+    d.set_item("iterations_per_second", rate(r.iterations))?;
+    if detailed {
+        let mut per = [0u64; 4];
+        for x in &t.tree().decisions {
+            per[x.street as usize] += t.tree().buckets[x.street as usize] as u64;
+        }
+        d.set_item("infosets_per_street", per.to_vec())?;
+    }
+    Ok(d)
+}
+
+#[pymethods]
+impl PyRangeTrainer {
+    #[new]
+    #[pyo3(signature = (config=None, threads=1))]
+    fn new(py: Python<'_>, config: Option<&Bound<'_, PyDict>>, threads: usize) -> PyResult<Self> {
+        let (c, meta) = match config {
+            Some(d) => parse_solver_config(d)?,
+            None => (SolverConfig::default(), String::new()),
+        };
+        let mut t = py.detach(|| RangeTrainer::new(c, threads)).map_err(verr)?;
+        t.meta = meta;
+        Ok(PyRangeTrainer { inner: t })
+    }
+
+    /// Run `iterations` iterations (one board, one traversal per player) on
+    /// `threads` threads, releasing the GIL; Ctrl-C as in `Trainer.run`.
+    #[pyo3(signature = (iterations, threads=1))]
+    fn run<'py>(&mut self, py: Python<'py>, iterations: u64, threads: usize) -> PyResult<Bound<'py, PyDict>> {
+        let t = &mut self.inner;
+        let mut interrupted = false;
+        let res = py.detach(|| {
+            t.run(iterations, threads, || {
+                interrupted = !Python::attach(|py| py.check_signals().is_ok());
+                !interrupted
+            })
+        });
+        res.map_err(verr)?;
+        if interrupted {
+            return Err(PyKeyboardInterrupt::new_err("training interrupted"));
+        }
+        range_stats(py, &self.inner, false)
+    }
+
+    #[pyo3(signature = (detailed=false))]
+    fn stats<'py>(&self, py: Python<'py>, detailed: bool) -> PyResult<Bound<'py, PyDict>> {
+        range_stats(py, &self.inner, detailed)
+    }
+
+    #[getter]
+    fn iterations(&self) -> u64 {
+        self.inner.iterations()
+    }
+
+    #[getter]
+    fn config_json(&self) -> String {
+        self.inner.config.to_json()
+    }
+
+    #[getter]
+    fn meta(&self) -> String {
+        self.inner.meta.clone()
+    }
+
+    #[setter]
+    fn set_meta(&mut self, meta: String) {
+        self.inner.meta = meta;
+    }
+
+    #[getter]
+    fn game_config(&self) -> PyGameConfig {
+        PyGameConfig::from_rust(&self.inner.config.game)
+    }
+
+    #[pyo3(signature = (path, interval_seconds))]
+    fn set_checkpoint(&mut self, path: Option<String>, interval_seconds: f64) {
+        self.inner.config.checkpoint_path = path;
+        self.inner.config.checkpoint_interval = interval_seconds;
+    }
+
+    fn action_abstraction(&self) -> PyActionAbstraction {
+        PyActionAbstraction { inner: self.inner.config.actions.clone() }
+    }
+
+    fn save(&mut self, py: Python<'_>, path: String) -> PyResult<()> {
+        let t = &mut self.inner;
+        py.detach(|| t.save(&path)).map_err(verr)
+    }
+
+    /// Load a checkpoint written by `save`.
+    #[staticmethod]
+    #[pyo3(signature = (path, threads=1))]
+    fn load(py: Python<'_>, path: String, threads: usize) -> PyResult<Self> {
+        let t = py.detach(|| RangeTrainer::load(&path, threads)).map_err(verr)?;
+        Ok(PyRangeTrainer { inner: t })
+    }
+
+    /// Whether the file at `path` is a checkpoint of this solver (rather
+    /// than of `Trainer`).
+    #[staticmethod]
+    fn is_checkpoint(path: String) -> bool {
+        RangeTrainer::is_checkpoint(&path)
+    }
+
+    /// Write the averaged strategy in the compact format; returns the
+    /// number of infosets written.
+    fn export_strategy(&mut self, py: Python<'_>, path: String) -> PyResult<u64> {
+        let t = &mut self.inner;
+        py.detach(|| t.export_strategy(&path)).map_err(verr)
+    }
+
+    /// `(regrets, strategy_sums)` of an infoset key, or None off the tree.
+    fn lookup(&self, key: u128) -> Option<(Vec<f32>, Vec<f32>)> {
+        let (street, bucket, seq) = decode_key(key);
+        self.inner.get(street, bucket, seq)
+    }
+}
+
+/// Winnings of strategy `a` against `b` in big blinds per hand, both seats
+/// averaged: `(mean, std_error)`. The strategies must share the game and the
+/// action set but may use different card buckets. Hole cards are integrated
+/// out over `boards` sampled boards, so this needs far fewer deals than a
+/// match between agents (which also covers off-tree play).
+#[pyfunction]
+#[pyo3(signature = (a, b, boards=20000, seed=0, threads=1))]
+fn compare_strategies(
+    py: Python<'_>,
+    a: PyRef<'_, PyBlueprintStrategy>,
+    b: PyRef<'_, PyBlueprintStrategy>,
+    boards: usize,
+    seed: u64,
+    threads: usize,
+) -> PyResult<(f64, f64)> {
+    let (a, b) = (&a.inner, &b.inner);
+    // Checked again on the trees, but preparing the buckets takes a while.
+    if a.config.game != b.config.game || a.config.actions != b.config.actions {
+        return Err(verr("the strategies use different games or action sets"));
+    }
+    let r = py.detach(|| {
+        let x = Contender::new(a, threads)?;
+        let y = if a.config.cards == b.config.cards {
+            Contender::with_cards(b, x.cards.rows.clone())?
+        } else {
+            Contender::new(b, threads)?
+        };
+        range_cfr::play(&x, &y, boards, seed, threads)
+    });
+    r.map(|r| (r.mean, r.std_error)).map_err(verr)
+}
+
+/// Lower bound on how much `strategy` can be exploited, in big blinds per
+/// hand: `(mean, std_error)`. Trains a best response for `iterations`
+/// iterations on the same betting tree and plays it on `boards` fresh boards.
+/// `cards` (a dict like the trainer's `cards`) gives the responder other,
+/// usually finer, buckets than the strategy's own. Compare values only for
+/// the same `iterations` and `cards`.
+#[pyfunction]
+#[pyo3(signature = (strategy, cards=None, iterations=20000, boards=20000, seed=0, threads=1))]
+fn best_response_gain(
+    py: Python<'_>,
+    strategy: PyRef<'_, PyBlueprintStrategy>,
+    cards: Option<&Bound<'_, PyAny>>,
+    iterations: u64,
+    boards: usize,
+    seed: u64,
+    threads: usize,
+) -> PyResult<(f64, f64)> {
+    let mut config = strategy.inner.config.clone();
+    config.checkpoint_interval = 0.0;
+    config.seed ^= seed;
+    if cards.is_some() {
+        config.cards = parse_cards(cards)?;
+    }
+    let s = &strategy.inner;
+    let r = py.detach(|| {
+        let target = Contender::new(s, threads)?;
+        let responder = if config.cards == s.config.cards {
+            RangeTrainer::with_cards(config, target.cards.rows.clone())?
+        } else {
+            RangeTrainer::new(config, threads)?
+        };
+        range_cfr::best_response_gain(target, responder, iterations, boards, seed, threads)
+    });
+    r.map(|r| (r.mean, r.std_error)).map_err(verr)
+}
+
+// ----------------------------------------------------------------------
 // BlueprintStrategy
 // ----------------------------------------------------------------------
 
@@ -742,6 +1049,11 @@ impl PyBlueprintStrategy {
         self.inner.lookup(key)
     }
 
+    /// Keys of all stored infosets (for small games and tests).
+    fn keys(&self) -> Vec<u128> {
+        self.inner.keys()
+    }
+
     /// For the player to act at the on-tree `abs_state` holding `hole` with
     /// the real `board`: `(indices, actions, probs, found)` where `indices`
     /// are abstract indices, `actions` the concrete actions in `abs_state`,
@@ -765,6 +1077,103 @@ impl PyBlueprintStrategy {
     }
 }
 
+// ----------------------------------------------------------------------
+// Searcher
+// ----------------------------------------------------------------------
+
+/// Real-time search on top of a blueprint (see engine/src/subgame.rs): solves
+/// the rest of the hand from the start of the current street. `seconds` is
+/// the thinking time per decision on the flop, turn and river; `threads = 0`
+/// uses every core. `warm_start` is how many iterations the blueprint's
+/// strategy counts for at the start of a solve on each of those streets, and
+/// `range_mix` the uniform share mixed into both ranges.
+#[pyclass(name = "Searcher", module = "poker_engine", skip_from_py_object)]
+pub(crate) struct PySearcher {
+    inner: Searcher,
+}
+
+type Decided<'py> = (Vec<PyAction>, Vec<Vec<f32>>, Bound<'py, PyDict>);
+
+#[pymethods]
+impl PySearcher {
+    #[new]
+    #[pyo3(signature = (strategy, seconds=[2.0, 1.0, 1.0], threads=0, warm_start=None, max_river_iterations=1000, range_mix=None, seed=0))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        py: Python<'_>,
+        strategy: PyRef<'_, PyBlueprintStrategy>,
+        seconds: [f64; 3],
+        threads: usize,
+        warm_start: Option<[f32; 3]>,
+        max_river_iterations: u64,
+        range_mix: Option<f32>,
+        seed: u64,
+    ) -> PyResult<Self> {
+        if seconds.iter().any(|x| !(0.0..=86_400.0).contains(x)) {
+            return Err(verr("seconds must be between 0 and a day"));
+        }
+        let mut o = SearchOptions { seed, ..Default::default() };
+        o.seconds[1..].copy_from_slice(&seconds);
+        o.max_iterations[3] = max_river_iterations.max(1);
+        if let Some(w) = warm_start {
+            o.warm_start[1..].copy_from_slice(&w);
+        }
+        if let Some(x) = range_mix {
+            if !(0.0..=1.0).contains(&x) {
+                return Err(verr("range_mix must be in [0, 1]"));
+            }
+            o.range_mix = x;
+        }
+        o.threads = if threads > 0 { threads } else { std::thread::available_parallelism().map_or(1, |n| n.get()) };
+        let s = &strategy.inner;
+        let threads = o.threads;
+        let bp = py.detach(|| Contender::new(s, threads)).map_err(verr)?;
+        Ok(PySearcher { inner: Searcher::new(Blueprint::new(s.config.clone(), bp), o) })
+    }
+
+    /// Forget the current hand.
+    fn new_hand(&mut self) {
+        self.inner.new_hand();
+    }
+
+    /// Search the decision of the player to act at `state` (flop or later) on
+    /// `board`. Only the betting is read from `state`, never hole cards:
+    /// the answer covers every hand. Returns the actions, one row of
+    /// probabilities per hand in `holes`, and statistics (`iterations`,
+    /// `decisions` in the tree, `seconds`, `reused` when an earlier solve of
+    /// the street was continued). Call it once per own decision, in order:
+    /// the answer is remembered as the strategy that was played.
+    fn decide<'py>(
+        &mut self,
+        py: Python<'py>,
+        state: PyRef<'_, PyGameState>,
+        board: Vec<i64>,
+        holes: Vec<[i64; 2]>,
+    ) -> PyResult<Decided<'py>> {
+        let street = state.inner.street();
+        let hands = holes
+            .iter()
+            .map(|h| hand_cards(street, h, &board).map(|(c, _)| hand_index(c[0], c[1])))
+            .collect::<PyResult<Vec<_>>>()?;
+        let board = to_cards(&board)?;
+        if board.len() != board_len(street) {
+            return Err(verr(format!("street {street} needs {} board cards", board_len(street))));
+        }
+        let (inner, state) = (&mut self.inner, &state.inner);
+        let r = py.detach(|| inner.decide(state, &board)).map_err(verr)?;
+        let actions = r.actions.actions().iter().map(|&a| PyAction { inner: a }).collect();
+        let n = r.actions.len;
+        let probs = hands.iter().map(|h| (0..n).map(|a| r.probs[a * HANDS + h]).collect()).collect();
+        let info = PyDict::new(py);
+        info.set_item("street", street)?;
+        info.set_item("iterations", r.iterations)?;
+        info.set_item("decisions", r.decisions)?;
+        info.set_item("seconds", r.seconds)?;
+        info.set_item("reused", r.reused)?;
+        Ok((actions, probs, info))
+    }
+}
+
 /// A concrete action from kind/amount (helper for converting other engines' actions).
 #[pyfunction]
 fn action_from(kind: u8, amount: i64) -> PyResult<PyAction> {
@@ -780,7 +1189,9 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyActionAbstraction>()?;
     m.add_class::<PyCardAbstraction>()?;
     m.add_class::<PyTrainer>()?;
+    m.add_class::<PyRangeTrainer>()?;
     m.add_class::<PyBlueprintStrategy>()?;
+    m.add_class::<PySearcher>()?;
     m.add_function(wrap_pyfunction!(canonical_index, m)?)?;
     m.add_function(wrap_pyfunction!(canonical_index_batch, m)?)?;
     m.add_function(wrap_pyfunction!(canonical_unindex, m)?)?;
@@ -788,6 +1199,9 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(preflop_class, m)?)?;
     m.add_function(wrap_pyfunction!(pseudo_harmonic, m)?)?;
     m.add_function(wrap_pyfunction!(hand_strength, m)?)?;
+    m.add_function(wrap_pyfunction!(equity_features, m)?)?;
+    m.add_function(wrap_pyfunction!(compare_strategies, m)?)?;
+    m.add_function(wrap_pyfunction!(best_response_gain, m)?)?;
     m.add_function(wrap_pyfunction!(make_infoset_key, m)?)?;
     m.add_function(wrap_pyfunction!(decode_infoset_key, m)?)?;
     m.add_function(wrap_pyfunction!(action_from, m)?)?;

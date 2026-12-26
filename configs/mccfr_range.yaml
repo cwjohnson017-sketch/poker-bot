@@ -1,0 +1,62 @@
+# The blueprint of the CPU-only bot (pokerbot/search/ENGINE.md): heads-up
+# no-limit, 100 big blinds, the action abstraction of DESIGN.md section 5.3,
+# trained by the range solver.
+#
+#   python scripts/build_buckets.py --config configs/buckets_500.yaml   # once
+#   python scripts/train_mccfr.py --config configs/mccfr_range.yaml
+#   python scripts/train_mccfr.py --config configs/mccfr_range.yaml \
+#       --resume runs/mccfr_range/checkpoint.bin --max-minutes 120   # train on
+#
+# Size. The abstract betting tree at 100bb has 92 / 2,568 / 15,024 / 55,364
+# decision nodes (preflop / flop / turn / river), so 169 / 500 / 500 / 500
+# buckets give 36M infosets: 1.1 GB of RAM, a 750 MB checkpoint and a 94 MB
+# strategy file.
+#
+# Time. The hour set below made 3.2M iterations on the 4-core development
+# container. The result beats the rule baselines, local best response does not
+# exploit it, and it wins 68 +- 8 mbb/hand from a 12-minute run. Speed scales
+# with the cores.
+
+engine: rust
+seed: 0
+
+game:
+  num_players: 2
+  stacks: [10000, 10000]   # 100 big blinds
+  small_blind: 50
+  big_blind: 100
+  ante: 0
+
+mccfr:
+  solver: range            # see pokerbot/blueprint/mccfr/README.md
+  iterations: 1000000000   # total; the time limit below normally ends the run
+  max_minutes: 60
+  threads: null            # null = every core
+  log_interval_seconds: 60
+
+  actions:                 # DESIGN.md 5.3; pot fractions are of the pot after calling
+    max_raises: 4          # per street
+    # 2.5x open / 3x 3-bet are 0.75 / 1.0 pot heads-up preflop.
+    preflop: [fold, check_call, [raise, 0.75], [raise, 1.0], allin]
+    flop:    [fold, check_call, [raise, 0.33], [raise, 0.75], [raise, 1.5], allin]
+    turn:    [fold, check_call, [raise, 0.5], [raise, 1.0], allin]
+    river:   [fold, check_call, [raise, 0.5], [raise, 1.0], [raise, 2.0], allin]
+
+  cards:
+    buckets: [169, 500, 500, 500]
+    # Written by scripts/build_buckets.py (paths relative to the repo root).
+    # Playing the blueprint needs the same files: do not rebuild them under a
+    # trained one, or keep copies next to its strategy file.
+    tables: {preflop: null,
+             flop: data/abstraction/buckets_500/flop.npy,
+             turn: data/abstraction/buckets_500/turn.npy,
+             river: data/abstraction/buckets_500/river.npy}
+
+  # Linear CFR: iteration t counts t times, for the whole run.
+  lcfr_stop: 1000000000
+
+  checkpoint:
+    path: runs/mccfr_range/checkpoint.bin
+    interval_seconds: 1200
+  output:
+    strategy: runs/mccfr_range/strategy.bin

@@ -1,0 +1,50 @@
+# Postflop card buckets for the CPU-only bot (mccfr_range.yaml): 500 / 500 /
+# 500 buckets. Runs on the CPU; no GPU needed. The 1000-bucket tables and the
+# feature cache that the neural blueprint reads come from buckets_hunl.yaml.
+#
+#   python scripts/build_buckets.py --config configs/buckets_500.yaml
+#   python scripts/build_buckets.py --config configs/buckets_500.yaml --streets flop
+#
+# configs/mccfr_range.yaml already points at the tables written here.
+#
+# Every class is computed exactly (all runouts) by the Rust engine, which
+# ranks all hands of a board together: 38 seconds for all three streets on 4
+# cores. The rest is k-means in torch. The whole build takes 1.5 minutes on the
+# 4-core development container (2.5 minutes with 1,000 buckets).
+#
+# How many buckets? The more training time, the more buckets pay off. On the
+# 4-core container 200 beat 500 by 76 mbb/hand after 3 minutes of training and
+# by 13 (+- 8) after 12 minutes. 500 is meant for an hour on a desktop; for a
+# run over night on many cores try 1000 (and change mccfr_range.yaml to match).
+#
+# Memory: ~3 GB of host RAM. Disk: ~280 MB of tables.
+
+seed: 0
+
+buckets:
+  out_dir: data/abstraction/buckets_500
+  device: cpu                # k-means only; cuda works too and is not needed
+  weighted: true             # weight classes by the raw hands they stand for
+  feature_cache: false       # recomputing the features takes 40 seconds
+  limit: null                # set (or --limit N) for a smoke run on N random indices
+
+  streets:
+    flop:
+      buckets: 500
+      bins: 10
+      runouts: 0             # all 1,081 (turn, river) runouts, exact equity each
+      sample: 250000         # fit centres on 250k of the 1.29M classes, then assign all
+      iters: 30
+      fit_chunk: 131072
+    turn:
+      buckets: 500
+      bins: 10
+      runouts: 0             # all 46 river cards, exact equity each
+      sample: 250000         # of 13.96M classes
+      iters: 30
+      fit_chunk: 131072
+    river:
+      buckets: 500
+      sample: 250000         # of 123M classes (1-D k-means on equity)
+      iters: 50
+      fit_chunk: 131072

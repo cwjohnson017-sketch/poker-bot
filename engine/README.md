@@ -112,11 +112,17 @@ formats. Python API:
 | `canonical_index`, `canonical_index_batch`, `canonical_unindex`, `canonical_size`, `preflop_class` | Suit-isomorphic hand indexing (169 / 1,286,792 / 13,960,050 / 123,156,254 classes) |
 | `pseudo_harmonic(a, b, x)`, `hand_strength(hole, board, samples, seed)` | Mapping probability; equity vs a random hand |
 | `Trainer(config)` | `run(iterations, threads)`, `stats(detailed)`, `save` / `Trainer.load`, `export_strategy`, `strategy(state, player)`, `infoset_key`, `lookup`, `entries` |
+| `RangeTrainer(config, threads)` | The fast range-based solver: same methods as `Trainer` except `strategy`, `infoset_key` and `entries`; `is_checkpoint(path)` |
+| `equity_features(street, bins, threads)` | Exact bucket features of a whole street: `(features, equity, weights)` by canonical index |
+| `compare_strategies(a, b, boards, seed, threads)` | Winnings of one strategy file against another, `(mean, std_error)` in bb/hand, with hole cards integrated out |
+| `best_response_gain(strategy, cards, iterations, boards, seed, threads)` | Lower bound on a strategy's exploitability, from a trained best response |
+| `Searcher(strategy, seconds, threads, ...)` | Real-time search from the flop on: `new_hand()`, `decide(state, board, holes)` -> `(actions, probabilities per hand, statistics)` |
 | `BlueprintStrategy(path)` | Exported strategy: `action_probs(abs_state, hole, board)`, `lookup(key)`, `game_config`, `action_abstraction()` |
 | `make_infoset_key`, `decode_infoset_key`, `action_from(kind, amount)` | Helpers |
 
 `cargo run --release --example mccfr_bench -- 4 20 100 50` prints the
-abstract betting-tree size and traversal throughput.
+abstract betting-tree size and traversal throughput; `range_bench` does the
+same for the range-based solver.
 
 ## Rules and conventions
 
@@ -247,7 +253,10 @@ engine/
   src/sim.rs        RNG and random play
   src/isomorphism.rs  suit-isomorphic canonical hand index
   src/abstraction.rs  action abstraction, pseudo-harmonic mapping, card buckets
-  src/mccfr.rs      tabular MCCFR solver, checkpoints, strategy files
+  src/boards.rs     whole-range board kernels: exact equities, bucket features, bucket rows
+  src/mccfr.rs      external-sampling MCCFR solver, checkpoints, strategy files
+  src/range_cfr.rs  range-based MCCFR solver (fast), strategy-vs-strategy evaluation
+  src/subgame.rs    real-time search: subgame solver, searcher, what search gains
   src/npy.rs        minimal .npy reader for bucket tables
   src/python.rs     PyO3 bindings (feature "python")
   src/python_mccfr.rs  PyO3 bindings for the solver and abstractions
@@ -255,5 +264,9 @@ engine/
   tests/scenarios.rs            hand-written betting scenarios + random invariants
   tests/test_python_bindings.py pytest suite for the bindings
   examples/throughput.rs        speed measurements
-  examples/mccfr_bench.rs       MCCFR traversal throughput, betting-tree sizes
+  examples/mccfr_bench.rs       external-sampling throughput, betting-tree sizes
+  examples/range_bench.rs       range-based solver throughput (BUCKETS=<table dir>)
+  examples/search_gain.rs       what searching one street gains over a blueprint
+  examples/search_match.rs      what searching every street gains, over whole hands
+  examples/features_bench.rs    time of the exact whole-street bucket features
 ```

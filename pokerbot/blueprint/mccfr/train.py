@@ -1,20 +1,30 @@
 """Training driver for the tabular MCCFR blueprint.
 
     python scripts/train_mccfr.py --config configs/mccfr_small.yaml
+    python scripts/train_mccfr.py --config configs/mccfr_range.yaml
     python scripts/train_mccfr.py --config configs/mccfr_hunl.yaml --threads 16
     python scripts/train_mccfr.py --config configs/mccfr_hunl.yaml \
         --resume runs/mccfr_hunl/checkpoint.bin
 
-The solver itself is ``poker_engine.Trainer`` (Rust). This module turns a YAML
-run config into the trainer's config dict, runs it in chunks with progress
-logs, writes checkpoints (periodically from Rust, and at the end) and exports
-the averaged strategy for ``BlueprintAgent``.
+The solver is written in Rust. ``mccfr.solver`` picks one of two that train the
+same abstract game and export strategies for the same ``BlueprintAgent``:
+
+* ``range`` (``poker_engine.RangeTrainer``): each traversal updates every hand
+  on a sampled board at once. Much faster; use it for real runs.
+* ``external`` (``poker_engine.Trainer``): classic one-hand external sampling,
+  kept as the simple reference. The default when the config names none.
+
+This module turns a YAML run config into the trainer's config dict, runs it in
+chunks with progress logs, writes checkpoints (periodically from Rust, and at
+the end) and exports the averaged strategy. A run stops at ``mccfr.iterations``
+or after ``mccfr.max_minutes`` of training, whichever comes first.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from collections.abc import Callable
@@ -24,6 +34,7 @@ from typing import Any
 from ...config import REPO_ROOT, git_hash, load_yaml
 from .interfaces import STREETS, normalize_action_spec
 
+SOLVERS = ("external", "range")
 GAME_KEYS = ("num_players", "stacks", "small_blind", "big_blind", "ante")
 SOLVER_KEYS = (
     "lcfr_discount_every",
@@ -104,19 +115,35 @@ def train(
     threads: int | None = None,
     resume: str | Path | None = None,
     log: Callable[[str], None] = print,
+    max_minutes: float | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """Train (or resume) per ``cfg``; returns ``(trainer, summary)``.
 
-    ``iterations`` is the total target (a resumed run continues up to it).
+    ``iterations`` is the total target (a resumed run continues up to it);
+    ``max_minutes`` limits this call's training time.
     Writes the final checkpoint and the exported strategy to the paths in
     ``mccfr.checkpoint.path`` and ``mccfr.output.strategy`` when set."""
     import poker_engine as pe
 
     m = cfg.get("mccfr") or {}
     target = int(iterations if iterations is not None else m.get("iterations", 100_000))
-    threads = int(threads if threads is not None else m.get("threads", 1))
+    if threads is None:
+        threads = m.get("threads", 1)
+    threads = int(threads or os.cpu_count() or 1)  # null = every core
     log_every = float(m.get("log_interval_seconds", 10))
+    if max_minutes is None:
+        max_minutes = m.get("max_minutes")
+    budget = float("inf") if max_minutes is None else 60.0 * float(max_minutes)
+    solver = str(m.get("solver", "external"))
+    if solver not in SOLVERS:
+        raise ValueError(f"mccfr.solver must be one of {SOLVERS}, got {solver!r}")
     sc = solver_config(cfg)
+    missing = [t for t in sc["cards"]["tables"] if t and not Path(t).exists()]
+    if missing and not resume:
+        raise FileNotFoundError(
+            f"bucket tables not found: {', '.join(missing)}. Build them first, for example with "
+            "python scripts/build_buckets.py --config configs/buckets_500.yaml"
+        )
     meta = {
         "git": git_hash(),
         "config_path": str(config_path) if config_path else None,
@@ -124,22 +151,33 @@ def train(
         "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
     if resume:
-        trainer = pe.Trainer.load(str(resume))
+        # The checkpoint decides the solver: the two formats differ.
+        if pe.RangeTrainer.is_checkpoint(str(resume)):
+            trainer = pe.RangeTrainer.load(str(resume), threads)
+        else:
+            trainer = pe.Trainer.load(str(resume))
         trainer.set_checkpoint(sc.get("checkpoint_path"), sc.get("checkpoint_interval", 0.0))
         log(f"# resumed {resume} at iteration {trainer.iterations}")
+    elif solver == "range":
+        trainer = pe.RangeTrainer(sc, threads)
     else:
         trainer = pe.Trainer(sc)
     trainer.meta = json.dumps(meta, default=str)
-    log(f"# git {meta['git']} | config {config_path} | threads {threads} | target {target} it")
+    log(
+        f"# git {meta['git']} | config {config_path} | {type(trainer).__name__} "
+        f"| threads {threads} | target {target} it"
+        + ("" if budget == float("inf") else f" or {budget / 60:g} min")
+    )
     t0 = time.time()
     chunk = 1000
     interrupted = False
     try:
-        while trainer.iterations < target:
+        while trainer.iterations < target and time.time() - t0 < budget:
             n = min(chunk, target - trainer.iterations)
             st = trainer.run(n, threads)
             rate = max(st["iterations_per_second"], 1.0)
-            chunk = max(1000, int(rate * log_every))
+            left = budget - (time.time() - t0)
+            chunk = max(100, int(rate * min(log_every, max(left, 0.0))))
             log(
                 f"it {st['iterations']:>11,d} | {st['iterations_per_second']:>9,.0f} it/s "
                 f"| {st['nodes_per_second']:>11,.0f} nodes/s | infosets {st['infosets']:>11,d} "
@@ -179,6 +217,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("--config", required=True, help="YAML run config (configs/mccfr_*.yaml)")
     ap.add_argument("--iterations", type=int, help="total iterations (overrides the config)")
+    ap.add_argument("--max-minutes", type=float, help="stop after this much training time")
+    ap.add_argument("--solver", choices=SOLVERS, help="override mccfr.solver")
     ap.add_argument("--threads", type=int, help="traversal threads (overrides the config)")
     ap.add_argument("--resume", help="checkpoint to continue from")
     ap.add_argument("--out-dir", help="write checkpoint.bin and strategy.bin here instead")
@@ -192,12 +232,21 @@ def main(argv: list[str] | None = None) -> int:
     m = cfg.setdefault("mccfr", {})
     if args.seed is not None:
         m["seed"] = args.seed
+    if args.solver:
+        m["solver"] = args.solver
     if args.out_dir:
         out = Path(args.out_dir)
         m.setdefault("checkpoint", {})["path"] = str(out.resolve() / "checkpoint.bin")
         m.setdefault("output", {})["strategy"] = str(out.resolve() / "strategy.bin")
     try:
-        train(cfg, args.config, args.iterations, args.threads, args.resume)
+        train(
+            cfg,
+            args.config,
+            args.iterations,
+            args.threads,
+            args.resume,
+            max_minutes=args.max_minutes,
+        )
     except KeyboardInterrupt:
         print("# interrupted", file=sys.stderr)
         return 130

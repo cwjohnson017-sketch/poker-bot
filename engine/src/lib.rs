@@ -12,13 +12,16 @@
 #![allow(clippy::needless_range_loop)]
 
 pub mod abstraction;
+pub mod boards;
 pub mod cards;
 pub mod eval;
 pub mod game;
 pub mod isomorphism;
 pub mod mccfr;
 pub mod npy;
+pub mod range_cfr;
 pub mod sim;
+pub mod subgame;
 
 #[cfg(feature = "python")]
 mod python;

@@ -1,5 +1,7 @@
 """Averaged-strategy files written by ``poker_engine.Trainer.export_strategy``.
 
+(The range solver's compact ``PBSTRAT2`` files are read by the Rust loader only.)
+
 Pure numpy reader for inspection, tests and tools; the play-time agent uses
 the Rust loader ``poker_engine.BlueprintStrategy`` instead. File layout
 (little-endian, see ``engine/src/mccfr.rs``)::
@@ -34,6 +36,7 @@ from typing import Any
 import numpy as np
 
 MAGIC = b"PBSTRAT1"
+COMPACT_MAGIC = b"PBSTRAT2"  # written by RangeTrainer; needs the betting tree to read
 SEQ_BITS = 97
 BUCKET_BITS = 29
 STREET_SHIFT = 126
@@ -115,6 +118,11 @@ class StrategyFile:
 def read_strategy(path: str | Path) -> StrategyFile:
     """Read an exported strategy file with numpy (no Rust needed)."""
     data = Path(path).read_bytes()
+    if data[:8] == COMPACT_MAGIC:
+        raise ValueError(
+            f"{path}: compact strategy files have no key table; "
+            "load them with poker_engine.BlueprintStrategy"
+        )
     if data[:8] != MAGIC:
         raise ValueError(f"{path}: not a strategy file")
     (version,) = struct.unpack_from("<I", data, 8)

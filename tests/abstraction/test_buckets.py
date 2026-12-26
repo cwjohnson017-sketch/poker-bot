@@ -15,6 +15,7 @@ from pokerbot.abstraction.buckets import (
     assign,
     build_street,
     centre_equity,
+    compute_features,
     kmeans,
     load_config,
     main,
@@ -23,7 +24,7 @@ from pokerbot.abstraction.buckets import (
     table_paths,
     to_cdf,
 )
-from pokerbot.abstraction.isomorphism import unindex_batch
+from pokerbot.abstraction.isomorphism import orbit_sizes, unindex_batch
 from pokerbot.config import REPO_ROOT
 
 
@@ -140,6 +141,40 @@ def test_one_dimensional_kmeans_matches_sorted_quantiles():
     assert torch.allclose(centres[:, 0].sort().values, torch.tensor([0.05, 0.5, 0.95]), atol=0.01)
 
 
+def test_one_dimensional_assign_matches_all_distances():
+    g = torch.Generator().manual_seed(1)
+    x = torch.randint(0, 200, (5000, 1), generator=g) / 200
+    c = torch.cat([torch.rand(40, 1, generator=g), x[:5], x[:5]])  # unsorted, with duplicates
+    labels, dmin = assign(x, c, "l2")
+    d = (x - c.T) ** 2
+    assert torch.equal(dmin, d.min(1).values)
+    assert torch.equal(labels, d.argmin(1))
+
+
+def test_exact_engine_features_match_the_torch_kernels(tmp_path):
+    """The full-street path (Rust, board by board) and the per-hand torch path
+    agree bit for bit, and so do the class weights."""
+    bc = BuildConfig(streets={}, out_dir=str(tmp_path))
+    sc = StreetConfig(runouts=0, bins=10)
+    feats, eqs, weights, stats = compute_features(1, sc, bc, None, log=lambda _m: None)
+    assert feats.shape == (pe.canonical_size(1), 10)
+    assert stats["raw_hands"] == 25_989_600
+    assert stats["equity_mean_weighted"] == pytest.approx(0.5, abs=1e-6)
+    idx = np.random.default_rng(3).integers(0, pe.canonical_size(1), 3)
+    reps = torch.from_numpy(unindex_batch(1, idx))
+    f, e = street_features(1, reps, bins=10)
+    assert np.array_equal(feats[idx], f.numpy())
+    assert np.allclose(eqs[idx], e.numpy(), atol=1e-6)
+    assert np.array_equal(weights[idx], orbit_sizes(1, reps).numpy())
+    # The feature cache holds them in the files the neural blueprint's strength
+    # tables read, and a second call takes them from there.
+    for name, want in (("features", feats), ("equity", eqs), ("weights", weights)):
+        assert np.array_equal(np.load(tmp_path / "features" / f"flop_{name}.npy"), want)
+    logs: list[str] = []
+    again = compute_features(1, sc, bc, None, log=logs.append)
+    assert "reusing cached features" in logs[0] and np.array_equal(again[1], eqs)
+
+
 def test_sample_mode_fits_on_a_subset_and_assigns_all(tmp_path):
     bc = BuildConfig(
         streets={"flop": StreetConfig(buckets=5, runouts=8, sample=40, iters=10, chunk=64)},
@@ -152,6 +187,7 @@ def test_sample_mode_fits_on_a_subset_and_assigns_all(tmp_path):
     assert int(r.labels.max()) < 5
     table = np.load(r.table_path, mmap_mode="r")
     assert np.array_equal(table[r.indices], r.labels)
+    del table  # Windows cannot replace a file that is still memory-mapped
     # A second run reuses the cached features and gives the same table.
     logs: list[str] = []
     r2 = build_street("flop", bc, log=logs.append)
