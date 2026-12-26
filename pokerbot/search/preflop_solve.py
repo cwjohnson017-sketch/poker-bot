@@ -93,6 +93,11 @@ class FrozenLeaves:
         k = (self.kappa if player == 0 else -self.kappa)[:, None]
         return (self.ev[player] + k) * blocked_sum(opp) - blocked_sum(opp * self.ev[1 - player])
 
+    def pair_values(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        """``sum_l a_l(h) * b_l(o) * U_l(h, o)`` as ``[C, C]`` over combo pairs
+        (``h`` player 0's, ``o`` player 1's; the caller drops pairs sharing a card)."""
+        return (a * (self.ev[0] + self.kappa[:, None])).t() @ b - a.t() @ (b * self.ev[1])
+
 
 @torch.no_grad()
 def freeze_leaves(solver: RangeSolver) -> FrozenLeaves:
@@ -118,28 +123,21 @@ def freeze_leaves(solver: RangeSolver) -> FrozenLeaves:
 
 
 @torch.no_grad()
-def class_values(solver: RangeSolver, chunk: int = 0) -> torch.Tensor:
+def class_values(solver: RangeSolver) -> torch.Tensor:
     """``[2, K, C]``: root values of each seat's hands against one unit of reach
     on every combo of each opponent class, with the postflop strategy (the
-    average) and the value-net leaves frozen. Replaces the solver's leaf provider."""
+    average) and the value-net leaves frozen. Replaces the solver's leaf provider.
+
+    Everything is linear once frozen, so both seats' values against every class are
+    sums over one table of hand against hand (:meth:`.RangeSolver.hand_matrix`)."""
     term = solver.terminals
     if len(term.value_ids):
         term.value_leaves = freeze_leaves(solver)
-    sigma = solver.average_strategy()
-    root = int(solver.tree.current_node)
-    ok = solver.board_valid_root.to(solver.dtype)
-    M = class_matrix(solver.device, solver.dtype) * ok
-    W = torch.zeros(2, K, C, dtype=solver.dtype, device=solver.device)
-    base = solver.ranges.clone()
-    for p in (0, 1):
-        for k in range(K):
-            if not bool(M[k].any()):
-                continue
-            r = base.clone()
-            r[1 - p] = M[k]
-            v, _ = solver.values(p, sigma, False, r)
-            W[p, k] = v[root]
-    return W * ok
+    if int(solver.tree.current_node) != 0:
+        raise ValueError("class_values needs a tree whose current decision is its root")
+    U = solver.hand_matrix()
+    M = class_matrix(solver.device, solver.dtype) * solver.board_valid_root
+    return torch.stack([M @ U.t(), -(M @ U)])
 
 
 def solve_flop_linear(

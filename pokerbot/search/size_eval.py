@@ -826,8 +826,8 @@ def resolve_below_root(
     for a in range(0, len(ids), 1024):  # chunks: [K, A, C] copies of the locked rows
         j = ids[a : a + 1024]
         want = (1 - mix) * sig[j] + mix * solver.uniform[j] if mix > 0 else sig[j]
-        diff = max(diff, float((solver.sigma[j] - want).abs().max()))
-        solver.sigma[j] = sig[j]
+        diff = max(diff, float((solver.strategy_at(j) - want).abs().max()))
+        solver.set_strategy(j, sig[j])
     del sig
     out = solver.average_strategy().cpu()
     info = {
