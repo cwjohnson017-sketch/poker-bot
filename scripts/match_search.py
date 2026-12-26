@@ -26,6 +26,7 @@ import json
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -69,6 +70,40 @@ def summarise(data: dict, bb: int) -> list[str]:
                 f"iterations mean {it.mean() if len(it) else float('nan'):.0f}"
             )
     return lines
+
+
+def play_chunk(
+    a: Any, b: Any, config: Any, deals: int, seed: int, engine: Any, adjust: bool = True
+) -> tuple[dict, Any]:
+    """Play ``deals`` duplicate deals: the chunk to store (per-deal results and the
+    search agents' per-decision stats) and the :class:`MatchResult`."""
+    t0 = time.time()
+    n0 = len(getattr(a, "stats", []))
+    nb0 = len(getattr(b, "stats", []))
+    res = run_duplicate_match(a, b, config, deals, seed=seed, engine=engine, luck_adjust=adjust)
+
+    def new_stats(agent, start: int) -> list[dict]:
+        return [
+            {key: v for key, v in s.items() if isinstance(v, int | float | bool | str | None)}
+            for s in getattr(agent, "stats", [])[start:]
+        ]
+
+    chunk = {
+        "seed": seed,
+        "a": res.samples.tolist(),
+        "adjusted": None if res.adjusted is None else res.adjusted.tolist(),
+        "search_stats": new_stats(a, n0),
+        "seconds": time.time() - t0,
+    }
+    if hasattr(b, "stats"):  # search against search: B's decisions too
+        chunk["b_search_stats"] = new_stats(b, nb0)
+    return chunk, res
+
+
+def save(out: Path, data: dict) -> None:
+    tmp = out.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data))
+    tmp.replace(out)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -130,31 +165,9 @@ def main(argv: list[str] | None = None) -> int:
     for k in range(done, n_chunks):
         deals = min(args.chunk, args.deals - k * args.chunk)
         t0 = time.time()
-        n0 = len(getattr(a, "stats", []))
-        nb0 = len(getattr(b, "stats", []))
-        res = run_duplicate_match(
-            a, b, config, deals, seed=args.seed + k, engine=engine, luck_adjust=not args.no_adjust
-        )
-
-        def new_stats(agent, start: int) -> list[dict]:
-            return [
-                {key: v for key, v in s.items() if isinstance(v, int | float | bool | str | None)}
-                for s in getattr(agent, "stats", [])[start:]
-            ]
-
-        chunk = {
-            "seed": args.seed + k,
-            "a": res.samples.tolist(),
-            "adjusted": None if res.adjusted is None else res.adjusted.tolist(),
-            "search_stats": new_stats(a, n0),
-            "seconds": time.time() - t0,
-        }
-        if hasattr(b, "stats"):  # search against search: B's decisions too
-            chunk["b_search_stats"] = new_stats(b, nb0)
+        chunk, res = play_chunk(a, b, config, deals, args.seed + k, engine, not args.no_adjust)
         data["chunks"].append(chunk)
-        tmp = out.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data))
-        tmp.replace(out)
+        save(out, data)
         log(f"chunk {k + 1}/{n_chunks}: {res.summary()} ({time.time() - t0:.0f}s)")
         for line in summarise(data, config.big_blind):
             log(f"#   {line}")

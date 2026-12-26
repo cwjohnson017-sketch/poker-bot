@@ -12,7 +12,16 @@ of a tabular blueprint from the range solver
 
 The production bot (`configs/match_search_vn.yaml`) uses `SearchAgent` and is not
 affected. **The two bots have not played each other yet**, so nothing here says
-which is stronger.
+which is stronger. On a machine that has both, this settles it:
+
+```bash
+python scripts/match_two_bots.py --hands 40    # a trial: do both bots run?
+python scripts/match_two_bots.py               # 4,000 hands, roughly 10 hours
+```
+
+Both bots get the production bot's thinking time per street. Deals are played
+twice with the seats swapped, card luck is taken out, and the number of hands is
+fixed in advance. Ctrl+C stops the match and the same command continues it.
 
 From nothing to a playing bot, on the CPU:
 
