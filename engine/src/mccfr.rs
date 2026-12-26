@@ -43,16 +43,18 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
 use crate::abstraction::{
-    AbstractAction, ActionAbstraction, ActionList, Bucketer, CardAbstraction, CardAbstractionSpec,
+    AbstractAction, ActionAbstraction, ActionList, Bucketer, CardAbstraction, CardAbstractionSpec, When,
 };
 use crate::cards::Card;
 use crate::eval::{evaluate_hole_board, HandRank};
 use crate::game::{Chips, GameConfig, GameState, MAX_PLAYERS};
+use crate::range_cfr::BettingTree;
 use crate::sim::{fresh_deck, Rng};
 
 // ----------------------------------------------------------------------
@@ -119,7 +121,7 @@ pub fn decode_key(key: u128) -> (usize, u32, Seq) {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-struct Key {
+pub(crate) struct Key {
     hi: u64,
     lo: u64,
 }
@@ -429,17 +431,21 @@ impl SolverConfig {
     /// JSON rendering (for strategy-file headers and logs).
     pub fn to_json(&self) -> String {
         let g = &self.game;
-        let action = |a: &AbstractAction| match a {
-            AbstractAction::Fold => "[\"fold\"]".to_string(),
-            AbstractAction::CheckCall => "[\"check_call\"]".to_string(),
-            AbstractAction::RaisePot(f) => format!("[\"raise\", {}]", f),
-            AbstractAction::AllIn => "[\"allin\"]".to_string(),
+        let action = |a: &AbstractAction, w: When| match (a, w) {
+            (AbstractAction::Fold, _) => "[\"fold\"]".to_string(),
+            (AbstractAction::CheckCall, _) => "[\"check_call\"]".to_string(),
+            (AbstractAction::RaisePot(f), When::Any) => format!("[\"raise\", {}]", f),
+            (AbstractAction::RaisePot(f), When::Open) => format!("[\"raise\", {}, \"open\"]", f),
+            (AbstractAction::RaisePot(f), When::Reraise) => format!("[\"raise\", {}, \"reraise\"]", f),
+            (AbstractAction::AllIn, _) => "[\"allin\"]".to_string(),
         };
-        let streets: Vec<String> = self
-            .actions
-            .streets
-            .iter()
-            .map(|l| format!("[{}]", l.iter().map(action).collect::<Vec<_>>().join(", ")))
+        let streets: Vec<String> = (0..4)
+            .map(|s| {
+                let l = &self.actions.streets[s];
+                let items: Vec<String> =
+                    l.iter().enumerate().map(|(i, a)| action(a, self.actions.when_at(s, i))).collect();
+                format!("[{}]", items.join(", "))
+            })
             .collect();
         let tables: Vec<String> = self
             .cards
@@ -482,7 +488,7 @@ impl SolverConfig {
         )
     }
 
-    fn write_bin(&self, w: &mut Vec<u8>) {
+    pub(crate) fn write_bin(&self, w: &mut Vec<u8>) {
         let g = &self.game;
         put_u32(w, g.num_players as u32);
         for &s in &g.stacks {
@@ -492,14 +498,19 @@ impl SolverConfig {
         put_i64(w, g.big_blind);
         put_i64(w, g.ante);
         w.push(self.actions.max_raises);
-        for l in &self.actions.streets {
+        for (s, l) in self.actions.streets.iter().enumerate() {
             w.push(l.len() as u8);
-            for a in l {
+            for (i, a) in l.iter().enumerate() {
                 match a {
                     AbstractAction::Fold => w.push(0),
                     AbstractAction::CheckCall => w.push(1),
                     AbstractAction::RaisePot(f) => {
-                        w.push(2);
+                        // 2 = unconditioned (the original format), 4 = open, 5 = reraise
+                        w.push(match self.actions.when_at(s, i) {
+                            When::Any => 2,
+                            When::Open => 4,
+                            When::Reraise => 5,
+                        });
                         w.extend_from_slice(&f.to_le_bytes());
                     }
                     AbstractAction::AllIn => w.push(3),
@@ -525,7 +536,7 @@ impl SolverConfig {
         put_u64(w, self.shards as u64);
     }
 
-    fn read_bin(r: &mut ByteReader) -> Result<SolverConfig, String> {
+    pub(crate) fn read_bin(r: &mut ByteReader) -> Result<SolverConfig, String> {
         let n = r.u32()? as usize;
         if !(2..=MAX_PLAYERS).contains(&n) {
             return Err("bad num_players".into());
@@ -537,16 +548,24 @@ impl SolverConfig {
         let game = GameConfig { num_players: n, stacks, small_blind: r.i64()?, big_blind: r.i64()?, ante: r.i64()? };
         let max_raises = r.u8()?;
         let mut streets: [Vec<AbstractAction>; 4] = Default::default();
-        for l in streets.iter_mut() {
+        let mut when: [Vec<When>; 4] = Default::default();
+        for (l, wl) in streets.iter_mut().zip(when.iter_mut()) {
             let len = r.u8()?;
             for _ in 0..len {
-                l.push(match r.u8()? {
-                    0 => AbstractAction::Fold,
-                    1 => AbstractAction::CheckCall,
-                    2 => AbstractAction::RaisePot(r.f64()?),
-                    3 => AbstractAction::AllIn,
+                let (a, w) = match r.u8()? {
+                    0 => (AbstractAction::Fold, When::Any),
+                    1 => (AbstractAction::CheckCall, When::Any),
+                    2 => (AbstractAction::RaisePot(r.f64()?), When::Any),
+                    3 => (AbstractAction::AllIn, When::Any),
+                    4 => (AbstractAction::RaisePot(r.f64()?), When::Open),
+                    5 => (AbstractAction::RaisePot(r.f64()?), When::Reraise),
                     k => return Err(format!("bad abstract action code {k}")),
-                });
+                };
+                l.push(a);
+                wl.push(w);
+            }
+            if wl.iter().all(|&w| w == When::Any) {
+                wl.clear();
             }
         }
         let mut buckets = [0u32; 4];
@@ -560,7 +579,7 @@ impl SolverConfig {
         }
         Ok(SolverConfig {
             game,
-            actions: ActionAbstraction { streets, max_raises },
+            actions: ActionAbstraction { streets, max_raises, when },
             cards: CardAbstractionSpec { buckets, hs_samples, tables },
             seed: r.u64()?,
             lcfr_discount_every: r.u64()?,
@@ -596,16 +615,16 @@ fn json_str(s: &str) -> String {
 // Binary helpers
 // ----------------------------------------------------------------------
 
-fn put_u32(w: &mut Vec<u8>, x: u32) {
+pub(crate) fn put_u32(w: &mut Vec<u8>, x: u32) {
     w.extend_from_slice(&x.to_le_bytes());
 }
-fn put_u64(w: &mut Vec<u8>, x: u64) {
+pub(crate) fn put_u64(w: &mut Vec<u8>, x: u64) {
     w.extend_from_slice(&x.to_le_bytes());
 }
 fn put_i64(w: &mut Vec<u8>, x: i64) {
     w.extend_from_slice(&x.to_le_bytes());
 }
-fn put_bytes(w: &mut Vec<u8>, b: &[u8]) {
+pub(crate) fn put_bytes(w: &mut Vec<u8>, b: &[u8]) {
     put_u32(w, b.len() as u32);
     w.extend_from_slice(b);
 }
@@ -619,13 +638,13 @@ fn put_opt_str(w: &mut Vec<u8>, s: Option<&str>) {
     }
 }
 
-struct ByteReader<'a> {
+pub(crate) struct ByteReader<'a> {
     b: &'a [u8],
     pos: usize,
 }
 
 impl<'a> ByteReader<'a> {
-    fn new(b: &'a [u8]) -> Self {
+    pub(crate) fn new(b: &'a [u8]) -> Self {
         ByteReader { b, pos: 0 }
     }
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
@@ -669,6 +688,7 @@ impl<'a> ByteReader<'a> {
 
 const CKPT_MAGIC: &[u8; 8] = b"PBMCCFR1";
 const STRAT_MAGIC: &[u8; 8] = b"PBSTRAT1";
+const COMPACT_MAGIC: &[u8; 8] = b"PBSTRAT2";
 const FORMAT_VERSION: u32 = 1;
 
 /// Per-traversal card information, computed lazily.
@@ -1140,17 +1160,17 @@ fn quantize(p: f32) -> u16 {
     (p.clamp(0.0, 1.0) * 65535.0).round() as u16
 }
 
-fn read_u32(r: &mut impl Read) -> Result<u32, String> {
+pub(crate) fn read_u32(r: &mut impl Read) -> Result<u32, String> {
     let mut b = [0u8; 4];
     r.read_exact(&mut b).map_err(|e| e.to_string())?;
     Ok(u32::from_le_bytes(b))
 }
-fn read_u64(r: &mut impl Read) -> Result<u64, String> {
+pub(crate) fn read_u64(r: &mut impl Read) -> Result<u64, String> {
     let mut b = [0u8; 8];
     r.read_exact(&mut b).map_err(|e| e.to_string())?;
     Ok(u64::from_le_bytes(b))
 }
-fn read_vec(r: &mut impl Read) -> Result<Vec<u8>, String> {
+pub(crate) fn read_vec(r: &mut impl Read) -> Result<Vec<u8>, String> {
     let n = read_u32(r)? as usize;
     let mut v = vec![0u8; n];
     r.read_exact(&mut v).map_err(|e| e.to_string())?;
@@ -1187,14 +1207,10 @@ pub fn infoset_key(
 // Strategy files
 // ----------------------------------------------------------------------
 
-fn write_strategy(path: &str, config: &SolverConfig, meta: &str, rows: &[Row], probs: &[u16]) -> Result<(), String> {
-    if let Some(dir) = std::path::Path::new(path).parent() {
-        if !dir.as_os_str().is_empty() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        }
-    }
+/// Common start of both strategy formats: magic, version, config, metadata.
+fn strategy_header(magic: &[u8; 8], config: &SolverConfig, meta: &str) -> Vec<u8> {
     let mut head = Vec::new();
-    head.extend_from_slice(STRAT_MAGIC);
+    head.extend_from_slice(magic);
     put_u32(&mut head, FORMAT_VERSION);
     let mut cfg = Vec::new();
     config.write_bin(&mut cfg);
@@ -1204,6 +1220,41 @@ fn write_strategy(path: &str, config: &SolverConfig, meta: &str, rows: &[Row], p
     while head.len() % 8 != 0 {
         head.push(0);
     }
+    head
+}
+
+fn create_parent(path: &str) -> Result<(), String> {
+    if let Some(dir) = std::path::Path::new(path).parent() {
+        if !dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Write a compact strategy file (`PBSTRAT2`, see [`BlueprintStrategy`]).
+/// `probs` is in [`crate::range_cfr::BettingTree`] order; `infosets` counts
+/// the rows that are not all zero.
+pub(crate) fn write_compact(
+    path: &str,
+    config: &SolverConfig,
+    meta: &str,
+    infosets: u64,
+    probs: &[u8],
+) -> Result<(), String> {
+    create_parent(path)?;
+    let mut head = strategy_header(COMPACT_MAGIC, config, meta);
+    put_u64(&mut head, infosets);
+    put_u64(&mut head, probs.len() as u64);
+    let tmp = format!("{path}.tmp");
+    let mut f = File::create(&tmp).map_err(|e| format!("{tmp}: {e}"))?;
+    f.write_all(&head).and_then(|_| f.write_all(probs)).map_err(|e| format!("{tmp}: {e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("{path}: {e}"))
+}
+
+fn write_strategy(path: &str, config: &SolverConfig, meta: &str, rows: &[Row], probs: &[u16]) -> Result<(), String> {
+    create_parent(path)?;
+    let mut head = strategy_header(STRAT_MAGIC, config, meta);
     let total = probs.len() as u64;
     if total > u32::MAX as u64 {
         return Err("strategy too large for 32-bit offsets".into());
@@ -1254,39 +1305,100 @@ fn write_strategy(path: &str, config: &SolverConfig, meta: &str, rows: &[Row], p
 ///
 /// Row `i` holds one probability per entry of `ActionAbstraction::legal`
 /// at the infoset (abstract list order, after de-duplication).
+///
+/// The compact format `PBSTRAT2` (written by the range solver) starts the
+/// same way, up to the padding, and then stores no keys at all:
+///
+/// ```text
+/// u64 N (infosets with a strategy) | u64 P
+/// P x u8 probs                       probability * 255, rounded
+/// ```
+///
+/// The order follows the betting tree rebuilt from the config
+/// (`BettingTree`): decision nodes in depth-first order, then actions, then
+/// buckets. An infoset whose values are all zero has no strategy. This is about a seventh of
+/// the size of `PBSTRAT1`.
 pub struct BlueprintStrategy {
     pub config: SolverConfig,
     pub config_json: String,
     pub meta: String,
     pub cards: CardAbstraction,
-    keys: Vec<Key>,
-    offsets: Vec<u32>,
-    probs: Vec<u16>,
+    store: Store,
+}
+
+enum Store {
+    /// `PBSTRAT1`: sorted keys, row offsets, probabilities.
+    Keyed { keys: Vec<Key>, offsets: Vec<u32>, probs: Vec<u16> },
+    /// `PBSTRAT2`: rows addressed through the betting tree.
+    Tree { tree: Box<BettingTree>, nodes: HashMap<u128, u32>, infosets: u64, probs: Vec<u8> },
+}
+
+/// Point the tables of `cards` to the files of the same name in `dir` where
+/// those exist. Returns whether a path changed.
+fn locate_tables(cards: &mut CardAbstractionSpec, dir: &Path) -> Result<bool, String> {
+    let mut changed = false;
+    for table in cards.tables.iter_mut().flatten() {
+        // The path may come from another operating system.
+        let name = table.rsplit(['/', '\\']).next().unwrap_or(table);
+        let near = dir.join(name);
+        if near.is_file() {
+            let near = near.to_string_lossy().into_owned();
+            changed |= *table != near;
+            *table = near;
+        } else if !Path::new(table).is_file() {
+            return Err(format!(
+                "bucket table {name} not found: put the tables this strategy was trained with next to it \
+                 (they were at {table} during training)"
+            ));
+        }
+    }
+    Ok(changed)
 }
 
 impl BlueprintStrategy {
+    /// Load a strategy file. The bucket tables it was trained with are taken
+    /// from the strategy file's own directory when they are there (by file
+    /// name), else from where they were during training. So a strategy can be
+    /// moved together with its tables.
     pub fn load(path: &str) -> Result<BlueprintStrategy, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-        Self::from_bytes(&bytes).map_err(|e| format!("{path}: {e}"))
+        let dir = Path::new(path).parent().unwrap_or(Path::new(""));
+        Self::from_bytes(&bytes, dir).map_err(|e| format!("{path}: {e}"))
     }
 
-    fn from_bytes(bytes: &[u8]) -> Result<BlueprintStrategy, String> {
+    fn from_bytes(bytes: &[u8], dir: &Path) -> Result<BlueprintStrategy, String> {
         let mut r = ByteReader::new(bytes);
-        if r.take(8)? != STRAT_MAGIC {
+        let magic = r.take(8)?;
+        let compact = magic == COMPACT_MAGIC;
+        if !compact && magic != STRAT_MAGIC {
             return Err("not a strategy file".into());
         }
         let version = r.u32()?;
         if version != FORMAT_VERSION {
             return Err(format!("unsupported strategy version {version}"));
         }
-        let config = SolverConfig::read_bin(&mut ByteReader::new(r.bytes()?))?;
-        let config_json = String::from_utf8(r.bytes()?.to_vec()).map_err(|_| "bad json")?;
+        let mut config = SolverConfig::read_bin(&mut ByteReader::new(r.bytes()?))?;
+        let mut config_json = String::from_utf8(r.bytes()?.to_vec()).map_err(|_| "bad json")?;
+        if locate_tables(&mut config.cards, dir)? {
+            config_json = config.to_json();
+        }
         let meta = String::from_utf8(r.bytes()?.to_vec()).map_err(|_| "bad meta")?;
         while !r.pos.is_multiple_of(8) {
             r.u8()?;
         }
         let n = r.u64()? as usize;
         let p = r.u64()? as usize;
+        if compact {
+            let tree = Box::new(BettingTree::new(&config)?);
+            if tree.values != p {
+                return Err(format!("strategy has {p} values, its betting tree needs {}", tree.values));
+            }
+            let nodes = tree.decisions.iter().enumerate().map(|(i, d)| (d.seq.0, i as u32)).collect();
+            let probs = r.take(p)?.to_vec();
+            let cards = CardAbstraction::new(config.cards.clone())?;
+            let store = Store::Tree { tree, nodes, infosets: n as u64, probs };
+            return Ok(BlueprintStrategy { config, config_json, meta, cards, store });
+        }
         let mut keys = Vec::with_capacity(n);
         for _ in 0..n {
             let hi = r.u64()?;
@@ -1303,27 +1415,60 @@ impl BlueprintStrategy {
             return Err("offsets do not match the probability count".into());
         }
         let cards = CardAbstraction::new(config.cards.clone())?;
-        Ok(BlueprintStrategy { config, config_json, meta, cards, keys, offsets, probs })
+        Ok(BlueprintStrategy { config, config_json, meta, cards, store: Store::Keyed { keys, offsets, probs } })
     }
 
+    /// Number of infosets with a stored strategy.
     pub fn len(&self) -> usize {
-        self.keys.len()
+        match &self.store {
+            Store::Keyed { keys, .. } => keys.len(),
+            Store::Tree { infosets, .. } => *infosets as usize,
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.keys.is_empty()
+        self.len() == 0
     }
 
     /// Probabilities stored for `key` (normalized), if any.
     pub fn lookup(&self, key: u128) -> Option<Vec<f32>> {
-        let k = Key::new(key);
-        let i = self.keys.binary_search(&k).ok()?;
-        let row = &self.probs[self.offsets[i] as usize..self.offsets[i + 1] as usize];
-        let sum: f32 = row.iter().map(|&q| q as f32).sum();
-        if sum <= 0.0 {
-            return Some(vec![1.0 / row.len() as f32; row.len()]);
+        match &self.store {
+            Store::Keyed { keys, offsets, probs } => {
+                let i = keys.binary_search(&Key::new(key)).ok()?;
+                let row = &probs[offsets[i] as usize..offsets[i + 1] as usize];
+                let sum: f32 = row.iter().map(|&q| q as f32).sum();
+                if sum <= 0.0 {
+                    return Some(vec![1.0 / row.len() as f32; row.len()]);
+                }
+                Some(row.iter().map(|&q| q as f32 / sum).collect())
+            }
+            Store::Tree { tree, nodes, probs, .. } => {
+                let (street, bucket, seq) = decode_key(key);
+                let d = &tree.decisions[*nodes.get(&seq.0)? as usize];
+                if d.street as usize != street || bucket >= tree.buckets[street] {
+                    return None;
+                }
+                let row = tree.row(d, bucket);
+                let sum: f32 = row.indices().map(|i| probs[i] as f32).sum();
+                (sum > 0.0).then(|| row.indices().map(|i| probs[i] as f32 / sum).collect())
+            }
         }
-        Some(row.iter().map(|&q| q as f32 / sum).collect())
+    }
+
+    /// Keys of all infosets with a stored strategy.
+    pub fn keys(&self) -> Vec<u128> {
+        match &self.store {
+            Store::Keyed { keys, .. } => keys.iter().map(|k| k.get()).collect(),
+            Store::Tree { tree, probs, .. } => {
+                let mut out = Vec::with_capacity(self.len());
+                tree.for_each_row(|d, b, row| {
+                    if row.indices().any(|i| probs[i] > 0) {
+                        out.push(make_key(d.street as usize, b, d.seq));
+                    }
+                });
+                out
+            }
+        }
     }
 
     /// The abstract actions at `abs_state` (whose history must be on the
@@ -1357,6 +1502,7 @@ mod tests {
             actions: ActionAbstraction {
                 streets: [street.clone(), street.clone(), street.clone(), street],
                 max_raises: 2,
+                when: Default::default(),
             },
             cards: CardAbstractionSpec { buckets: [4, 4, 4, 4], hs_samples: 16, tables: Default::default() },
             seed: 1,

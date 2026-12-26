@@ -19,6 +19,7 @@
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::OnceLock;
 
+use crate::boards::{river_equities, HANDS, HAND_CARDS, RIVER_HANDS};
 use crate::cards::Card;
 use crate::eval::evaluate_masks;
 use crate::game::{Action, ActionKind, Chips, GameConfig, GameState, LegalActions};
@@ -51,6 +52,30 @@ pub enum AbstractAction {
 impl AbstractAction {
     pub fn is_raise(&self) -> bool {
         matches!(self, AbstractAction::RaisePot(_) | AbstractAction::AllIn)
+    }
+}
+
+/// When a sized raise (`RaisePot`) is offered: always, only as the street's
+/// first voluntary raise (an opening bet or raise), or only facing one (a
+/// re-raise).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum When {
+    #[default]
+    Any,
+    Open,
+    Reraise,
+}
+
+impl When {
+    /// Whether an entry with this condition is offered after `n_raises`
+    /// voluntary raises on the street.
+    #[inline]
+    pub fn allows(self, n_raises: usize) -> bool {
+        match self {
+            When::Any => true,
+            When::Open => n_raises == 0,
+            When::Reraise => n_raises >= 1,
+        }
     }
 }
 
@@ -89,11 +114,14 @@ impl ActionList {
     }
 }
 
-/// Per-street abstract action lists plus a raise cap per street.
+/// Per-street abstract action lists plus a raise cap per street. `when`
+/// holds a condition per entry of `streets` (an empty list: all `Any`); only
+/// `RaisePot` entries may carry one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActionAbstraction {
     pub streets: [Vec<AbstractAction>; 4],
     pub max_raises: u8,
+    pub when: [Vec<When>; 4],
 }
 
 impl Default for ActionAbstraction {
@@ -111,6 +139,7 @@ impl Default for ActionAbstraction {
                 vec![Fold, CheckCall, RaisePot(0.5), RaisePot(1.0), RaisePot(2.0), AllIn],
             ],
             max_raises: 4,
+            when: Default::default(),
         }
     }
 }
@@ -145,6 +174,12 @@ pub fn pseudo_harmonic(a: f64, b: f64, x: f64) -> f64 {
 }
 
 impl ActionAbstraction {
+    /// Condition of entry `i` on street `s`.
+    #[inline]
+    pub fn when_at(&self, s: usize, i: usize) -> When {
+        self.when[s].get(i).copied().unwrap_or_default()
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.max_raises == 0 || self.max_raises > MAX_RAISES_CAP {
             return Err(format!("max_raises must be in 1..={MAX_RAISES_CAP}, got {}", self.max_raises));
@@ -156,6 +191,14 @@ impl ActionAbstraction {
             if !list.contains(&AbstractAction::CheckCall) {
                 return Err(format!("street {s}: check_call must be in the action list"));
             }
+            if !self.when[s].is_empty() && self.when[s].len() != list.len() {
+                return Err(format!("street {s}: {} conditions for {} actions", self.when[s].len(), list.len()));
+            }
+            for (i, a) in list.iter().enumerate() {
+                if self.when_at(s, i) != When::Any && !matches!(a, AbstractAction::RaisePot(_)) {
+                    return Err(format!("street {s}: only sized raises take an open/reraise condition, not {a:?}"));
+                }
+            }
             for a in list {
                 if let AbstractAction::RaisePot(f) = a {
                     if !(f.is_finite() && *f > 0.0) {
@@ -165,7 +208,7 @@ impl ActionAbstraction {
             }
             for i in 0..list.len() {
                 for j in 0..i {
-                    if list[i] == list[j] {
+                    if list[i] == list[j] && self.when_at(s, i) == self.when_at(s, j) {
                         return Err(format!("street {s}: duplicate action {:?}", list[i]));
                     }
                 }
@@ -192,8 +235,10 @@ impl ActionAbstraction {
     }
 
     fn legal_with(&self, state: &GameState, la: &LegalActions, out: &mut ActionList) {
-        let list = &self.streets[state.street()];
-        let raises_ok = la.can_raise() && state.num_raises_this_street() < self.max_raises as usize;
+        let s = state.street();
+        let list = &self.streets[s];
+        let n_raises = state.num_raises_this_street();
+        let raises_ok = la.can_raise() && n_raises < self.max_raises as usize;
         let mut is_allin = [false; MAX_ABSTRACT_ACTIONS];
         for (i, a) in list.iter().enumerate() {
             let concrete = match *a {
@@ -205,7 +250,7 @@ impl ActionAbstraction {
                 }
                 AbstractAction::CheckCall => Action::check_call(),
                 AbstractAction::RaisePot(f) => {
-                    if !raises_ok {
+                    if !raises_ok || !self.when_at(s, i).allows(n_raises) {
                         continue;
                     }
                     Action::raise_to(la.clamp_raise_to(pot_raise_to(state, f)))
@@ -373,10 +418,26 @@ pub fn config_of(state: &GameState) -> GameConfig {
 // Card abstraction
 // ----------------------------------------------------------------------
 
+/// Call `f(hand index, cards)` for every hand that shares no card with `board`.
+fn for_live_hands(board: &[Card], mut f: impl FnMut(usize, [Card; 2])) {
+    let dead: u64 = board.iter().fold(0, |m, &c| m | 1 << c);
+    for (h, &[a, b]) in HAND_CARDS.iter().enumerate() {
+        if dead & (1 << a | 1 << b) == 0 {
+            f(h, [a, b]);
+        }
+    }
+}
+
 /// Maps `(street, hole, board)` to a bucket in `0..num_buckets(street)`.
 pub trait Bucketer: Send + Sync {
     fn bucket(&self, street: usize, hole: [Card; 2], board: &[Card]) -> u32;
     fn num_buckets(&self, street: usize) -> u32;
+    /// Buckets of all hands on `board` (exactly the cards of `street`), by
+    /// [`hand_index`](crate::boards::hand_index); hands that share a card
+    /// with the board are left alone.
+    fn bucket_board(&self, street: usize, board: &[Card], out: &mut [u16]) {
+        for_live_hands(board, |h, hole| out[h] = self.bucket(street, hole, board) as u16);
+    }
 }
 
 impl<F: Fn(usize, [Card; 2], &[Card]) -> u32 + Send + Sync> Bucketer for (F, [u32; 4]) {
@@ -618,6 +679,24 @@ impl Bucketer for CardAbstraction {
     fn num_buckets(&self, street: usize) -> u32 {
         self.spec.buckets[street]
     }
+
+    fn bucket_board(&self, street: usize, board: &[Card], out: &mut [u16]) {
+        if street == 3 && self.tables[3].is_none() {
+            // The default river bucket is exact hand strength: one sweep
+            // instead of 990 evaluations per hand.
+            let mut ranked = Vec::with_capacity(RIVER_HANDS);
+            let mut eq = vec![0.0f32; HANDS];
+            river_equities(board, &mut ranked, &mut eq);
+            let n = self.spec.buckets[3];
+            for &(_, h) in &ranked {
+                // Back to the exact half-win count, then as `default_bucket`.
+                let hs = (eq[h as usize] as f64 * 1980.0).round() * 0.5 / 990.0;
+                out[h as usize] = ((hs * n as f64) as u32).min(n - 1) as u16;
+            }
+            return;
+        }
+        for_live_hands(board, |h, hole| out[h] = self.bucket(street, hole, board) as u16);
+    }
 }
 
 #[cfg(test)]
@@ -680,11 +759,41 @@ mod tests {
                 vec![AbstractAction::CheckCall],
             ],
             max_raises: 4,
+            when: Default::default(),
         };
         let s = GameState::new_hand(&cfg(20_000), 0, &deck()).unwrap();
         let l = tiny.legal(&s);
         assert_eq!(l.actions(), &[Action::check_call(), Action::raise_to(200)]);
         assert_eq!(l.indices(), &[0, 1]);
+    }
+
+    #[test]
+    fn open_and_reraise_conditions() {
+        use AbstractAction::*;
+        let flop = vec![Fold, CheckCall, RaisePot(0.33), RaisePot(1.0), RaisePot(1.0), AllIn];
+        let flop_when = vec![When::Any, When::Any, When::Open, When::Open, When::Reraise, When::Any];
+        let a = ActionAbstraction {
+            streets: [vec![Fold, CheckCall, RaisePot(1.0), AllIn], flop.clone(), flop.clone(), flop],
+            max_raises: 4,
+            when: [vec![], flop_when.clone(), flop_when.clone(), flop_when],
+        };
+        a.validate().unwrap();
+        // Preflop limp and check -> flop, first to act: the open sizes, not the reraise one.
+        let mut s = GameState::new_hand(&cfg(20_000), 0, &deck()).unwrap();
+        s.apply(Action::check_call()).unwrap();
+        s.apply(Action::check_call()).unwrap();
+        assert_eq!(s.street(), 1);
+        assert_eq!(a.legal(&s).indices(), &[1, 2, 3, 5]);
+        // Facing a bet: only the reraise size (plus fold, call and all-in).
+        s.apply(Action::raise_to(150)).unwrap();
+        assert_eq!(a.legal(&s).indices(), &[0, 1, 4, 5]);
+        // A condition on a non-raise entry is rejected; equal sizes need different conditions.
+        let mut bad = a.clone();
+        bad.when[1][5] = When::Open;
+        assert!(bad.validate().is_err());
+        let mut dup = a.clone();
+        dup.when[1][4] = When::Open;
+        assert!(dup.validate().is_err());
     }
 
     #[test]

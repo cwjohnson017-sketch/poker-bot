@@ -1,17 +1,30 @@
-# Real-time search defaults (pokerbot/search, SearchAgent).
-# Sized for an RTX 4070 Ti; see pokerbot/search/README.md for CPU numbers
-# and tuning. Every key is optional; missing keys use the dataclass defaults.
+# Real-time search defaults; see pokerbot/search/README.md for measurements and
+# tuning. Every key is optional; missing keys use the dataclass defaults.
 
 search:
-  device: auto              # auto | cuda | cpu
+  # engine: the Rust search on the CPU (search:blueprint:<file> only).
+  # torch: SearchAgent, for every other blueprint. auto picks engine if it can.
+  backend: auto
   seed: 0
   time_budget:              # seconds per decision: tree + rollouts + solve
     flop: 2.0
     turn: 1.0
     river: 1.0
+  fallback_on_error: true   # play the blueprint if a solve fails
+
+  engine:                   # backend: engine
+    threads: null           # null = every core
+    # How many iterations the blueprint counts for at the start of a solve.
+    # Weaker warm starts lost on flop and turn; the river solves exactly
+    # and does better from scratch.
+    warm_start: {flop: 10000, turn: 10000, river: 0}
+    max_river_iterations: 1000
+    range_mix: 0.02         # uniform share mixed into both ranges
+
+  # Everything below is for backend: torch (sized for an RTX 4070 Ti).
+  device: auto              # auto | cuda | cpu
   min_iterations: 10        # always run at least this many, even over budget
   remove_own_blockers: true # drop combos holding our cards from the opponent range
-  fallback_on_error: true   # play the blueprint if a solve fails
 
   tree:
     actions: default        # default = DEFAULT_SPEC (DESIGN.md 5.3), or 4 lists of actions
@@ -20,6 +33,9 @@ search:
     max_nodes: 20000        # budget; sizes are dropped deepest-first above it
     chance_cards: null      # null = every card at chance nodes; int = subsample
     min_chance_cards: 4
+    leaf_budget_cost: null  # nodes a depth-limit leaf counts for in max_nodes (null: 1 + k
+                            # with rollouts, 1 with value_net; 1 + k gives a value-net tree
+                            # the rollout tree's abstraction). tree.leaf_mode follows leaf.mode
 
   solver:
     algorithm: dcfr         # dcfr | cfr+
@@ -31,7 +47,11 @@ search:
     chunk_rows: 4096
     dtype: float32
 
-  leaf:                     # depth-limit leaves: Pluribus continuation strategies
+  leaf:                     # depth-limit leaves
+    mode: rollouts          # rollouts (Pluribus continuations below) | value_net (a river
+                            # value net at turn-end leaves; flop solves need depth_streets >= 1)
+    net: null               # value_net: checkpoint path (ValueNetPredictor.from_path)
+    net_every: 1            # value_net: re-run the net every n regret updates (1 = exact)
     strategies: [blueprint, fold, call, raise]
     bias: 5.0
     rollouts: 2             # per leaf
