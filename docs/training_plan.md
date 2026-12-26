@@ -67,6 +67,19 @@ python scripts/match_two_bots.py              # the full match; rerun to continu
 
 In order of payoff. Each change must give the same answers as the old code in tests and show its speedup on the PC. Otherwise it is dropped.
 
+**Status, 2026-12-26.** Written and tested on a CPU. No GPU has run any of it, so the first job on the PC is `python scripts/bench_speed.py`, which times the new code against the old solver in about 3 minutes.
+
+| | State | Measured on one CPU core |
+|---|---|---|
+| 2.1 Flop solver | done | 2.9 s to 0.8 s per iteration on the production tree, without the net |
+| Preflop class values (new) | done | 499 s to 1.8 s per flop solve |
+| 2.2 Fewer GPU-hours for tests | not started | |
+| 2.3 River accuracy | done, opt-in: `--tolerance 0.0015 --iterations 1500` | labels within 0.003 to 0.005 of the pot at every stack depth |
+| 2.4 Data size, loading, resuming | done, except reading shards from disk | needs the GPU |
+| 2.5 Preflop from a neighbor | not started | |
+
+**Preflop class values** were not in this plan. After each flop solve, `solve_preflop.py` ran 338 passes through the tree to learn what every hand is worth against each of the 169 starting-hand classes. One matrix product per group of hand endings now gives all of it. The flop iterations account for about 10 of the 18 hours of the last preflop solve, and this step for much of the rest.
+
 ### 2.1 Rewrite the flop solver (target: 2x)
 
 - **Evidence:** the river solver was already rewritten to a compact layout, and handles about 2,640 tree nodes per millisecond. The flop solver handles about 310.
@@ -97,14 +110,14 @@ All river training data uses the same 300 or 400 iterations. I compared 300 iter
 - **Small pots with deep stacks are under-solved.** There the label error is as large as the net's own error, about 0.03. This will matter more at 200bb.
 - **Large pots are over-solved.** 75 to 100 iterations would be enough.
 - **Change:** set iterations by stack-to-pot ratio, and floor regrets at zero. The floor gave 19% lower exploitability at 300 iterations and was better in 15 of 16 spots.
-- **Expected:** about 1.3 to 1.5x faster if small pots stay at 300. Spending the saving on small pots gives much better labels at about today's speed. I recommend that for 200bb.
+- **Built as:** each batch runs until its mean exploitability is 0.15% of the pot. That takes about 100 iterations for large pots and 600 for small ones. It is a quality gain at about today's speed, not a speedup. A looser `--tolerance 0.003` would be faster.
 - **Caveat:** the table has two spots per row and used synthetic ranges. Repeat it on the PC with a few hundred real ones.
 
 ### 2.4 Remove the data-size limit
 
-- **Memory:** the loader holds two copies of the data, so 64 GB runs out at about 3M samples. Today's set is 1.4M. Read shards from disk instead.
-- **Speed:** training steps for the same river net took about 6 ms with data on the GPU and 20 ms from system memory. Load the next batches in the background.
-- **Interruptions:** net training cannot resume today. Save a checkpoint every 10 minutes.
+- **Memory:** the loader held two copies of the data, so 64 GB ran out at about 3M samples. Today's set is 1.4M. It now holds one, which doubles the limit to about 6M. Step 6's 10M samples still need shards read from disk.
+- **Speed:** training steps for the same river net took about 6 ms with data on the GPU and 20 ms from system memory. The next batches now load in the background (`--prefetch`).
+- **Interruptions:** training saves its state every 10 minutes, and the same command with `--resume` continues it. A resumed run ends in the same net as one that was never stopped.
 
 ### 2.5 Start each preflop table from a neighbor
 

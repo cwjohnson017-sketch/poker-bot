@@ -23,7 +23,7 @@ the production bot's included, always use this one.
 | `value_net.py` | the river value net: board strength-percentile buckets, `RiverValueNet` (zero-sum output), `ValueNetPredictor` |
 | `value_train.py` | value-net training data (shards), training loop, held-out report |
 | `value_ranges.py` | river-root (or turn-end) states for training: blueprint self-play ranges on `VecNLHE`, perturbed and DeepStack-style random ranges |
-| `value_data.py` | data generation: states batched by pot, solved exactly, written as shards (`scripts/gen_value_data.py`) |
+| `value_data.py` | data generation: states batched by pot, solved exactly, written as shards (`scripts/gen_value_data.py`). `--tolerance 0.0015 --iterations 1500` solves every batch to the same accuracy instead of for the same number of iterations |
 | `turn_net.py` | the turn-end net (DeepStack's auxiliary net): turn-end buckets (`TurnFeatureCache`), `TurnEndPredictor`, `load_leaf_predictor`, `train_turn_net` |
 | `turn_data.py` | turn-end data with targets bootstrapped from the river net, no solving (`scripts/gen_turn_data.py`) |
 | `batch_solver.py` | `BatchRiverSolver`: DCFR on many river subgames sharing one betting tree, `river_tree` |
@@ -32,7 +32,8 @@ the production bot's included, always use this one.
 | `spot_eval.py` | exact-river exploitability of flop search decisions on the evaluation spots (`exploit_spots`, `turn_spots`, `score_profile`), `scripts/eval_search_exploit.py` |
 | `size_eval.py` | named search variants (node budget + config overrides) under a time budget, scored on one trunk: translated, re-searched at off-tree opponent sizes, and re-solved below the root street; flop or turn spots (`scripts/eval_tree_size.py`) |
 | `tree_map.py` | a strategy translated onto a richer tree with the same root (`translate_sigma`), off-tree edges for re-searches |
-| `solver.py` | `RangeSolver`: DCFR / CFR+, alternating updates, exact best response and exploitability |
+| `solver.py` | `RangeSolver`: DCFR / CFR+, alternating updates, exact best response and exploitability; `hand_matrix`: every hand against every hand in one pass |
+| `edges.py` | the compact row order of `RangeSolver`'s tables: one row per action, siblings together |
 | `gadget.py` | safe resolving gadget, continual-resolving cache |
 | `agent.py` | `SearchAgent`, `make_search_agent` (match runner: `search:<blueprint spec>`) |
 | `engine_agent.py` | `EngineSearchAgent`, the CPU-only search of [`ENGINE.md`](ENGINE.md) |
