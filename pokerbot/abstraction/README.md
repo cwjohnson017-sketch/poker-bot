@@ -106,18 +106,32 @@ canonical order, each round sorted ascending.
 
 | Street | Feature |
 |---|---|
-| river | exact equity (win + tie/2) against all 990 opponent hands (`pokerbot.env.equity.equity_river`) |
-| turn | `bins`-bin histogram (default 10 equal-width bins on [0, 1]) of the exact river equity over **all 46 river cards** (`runouts: 0`; a positive value samples that many) |
-| flop | the same histogram over `runouts` **sampled** (turn, river) runouts, exact river equity each (`pokerbot.env.equity.equity_histogram`); `runouts: 0` enumerates all 1,081 |
+| river | exact equity (win + tie/2) against all 990 opponent hands |
+| turn | `bins`-bin histogram (default 10 equal-width bins on [0, 1]) of the exact river equity over all 46 river cards |
+| flop | the same histogram over all 1,081 (turn, river) runouts |
 
 Each class also gets its mean equity (used to order buckets and for
 statistics) and its orbit size (the weight).
+
+There are two implementations, which agree bit for bit (tested):
+
+* **Whole street, board by board** (`poker_engine.equity_features`,
+  `engine/src/boards.rs`). Used when a street is built in full with
+  `runouts: 0`, the normal case. All 1,081 hands of a five-card board are
+  ranked and sorted once, and one sweep with card removal gives every hand's
+  exact equity. That replaces 990 evaluations per hand with one, and
+  isomorphic boards are computed once.
+* **Per hand, on torch** (`street_features`, `pokerbot.env.equity`). Used for
+  smoke runs on a subset (`limit`) and when `runouts: N` asks for sampled
+  runouts.
 
 ### Clustering
 
 * **River:** weighted 1-D k-means on equity. Lloyd's algorithm starts from
   the weighted `(j + 0.5)/k` quantiles. Centres are sorted and every class
-  goes to the nearest centre, so bucket ids are monotone in equity (tested).
+  goes to the nearest centre (binary search), so bucket ids are monotone in
+  equity (tested). River equity takes fewer than 2,000 distinct values, so
+  1,000 requested buckets leave about 780 distinct centres.
 * **Flop, turn:** weighted k-means under the earth mover's distance. For 1-D
   histograms on equally spaced bins, EMD is exactly the L1 distance between
   the cumulative sums. Points are therefore mapped to CDF space (`bins - 1`
@@ -135,13 +149,14 @@ statistics) and its orbit size (the weight).
 
 ### Pipeline, memory and outputs
 
-For each street, features are computed `chunk` classes at a time on the
-device. Equity kernels evaluate at most `max_rows` 7-card hands per call.
-Results go to host arrays, memory-mapped under `<out_dir>/features/` when
-`feature_cache: true`; a re-run with the same feature settings reuses them,
-for example to try another bucket count. Next come the fit (all rows or a
-sample) and the chunked assignment. Peak host memory for the river is about
-3 GB, and VRAM is bounded by `max_rows` and `fit_chunk`.
+For each street the features are computed first, then the fit (all rows or a
+sample) and the chunked assignment. Peak host memory for the river is a few
+GB. Whole-street features run on `threads` CPU threads (default: all cores)
+and take seconds. The torch path computes `chunk` classes at a time on `device`,
+with at most `max_rows` 7-card hands per kernel call. Either way they are also
+written to `<out_dir>/features/` when `feature_cache: true`. The neural
+blueprint's strength tables read them there, so keep it on for
+`buckets_hunl.yaml`.
 
 Per street, `out_dir` receives:
 
@@ -171,22 +186,24 @@ counts the padded entries.
 # smoke run on the CPU (~10 s): 256 classes per street, 8 buckets
 python scripts/build_buckets.py --config configs/buckets_tiny.yaml
 
-# the real tables on the RTX 4070 Ti
+# 500 buckets, for the CPU-only bot: 1.5 minutes on 4 CPU cores
+python scripts/build_buckets.py --config configs/buckets_500.yaml
+
+# 1000 buckets and the feature cache, which the neural blueprint reads too
 python scripts/build_buckets.py --config configs/buckets_hunl.yaml --device cuda
 python scripts/build_buckets.py --config configs/buckets_hunl.yaml --streets river   # one street
-python scripts/build_buckets.py --config configs/buckets_hunl.yaml --limit 20000     # measure idx/s first
 ```
 
-To train the blueprint on the tables, set these in `configs/mccfr_hunl.yaml`
-(the script prints the lines at the end):
+The blueprint config names the tables it trains on (the script prints the
+lines at the end), for example:
 
 ```yaml
   cards:
-    buckets: [169, 1000, 1000, 1000]
+    buckets: [169, 500, 500, 500]
     tables: {preflop: null,
-             flop: data/abstraction/buckets_hunl/flop.npy,
-             turn: data/abstraction/buckets_hunl/turn.npy,
-             river: data/abstraction/buckets_hunl/river.npy}
+             flop: data/abstraction/buckets_500/flop.npy,
+             turn: data/abstraction/buckets_500/turn.npy,
+             river: data/abstraction/buckets_500/river.npy}
 ```
 
 `pokerbot/blueprint/mccfr/train.py` already passes `cards.tables` (paths
@@ -196,55 +213,25 @@ validates their length and range when it loads them.
 few seconds on tiny generated tables. It checks that every infoset's bucket
 is in range and that the solver's bucket equals `table[canonical_index]`.
 Checkpoints and strategy files store the tables' absolute paths and load
-them again. `BlueprintAgent` therefore needs the same files at the same
-place at play time, so do not move or rebuild them under a trained
-blueprint.
+them again; a strategy file prefers tables that lie next to it. Either way
+playing a blueprint needs the very tables it was trained with, so do not
+rebuild them under it.
 
-### Throughput and expected 4070 Ti times
+### Build time
 
-Measured on the 4-core development container (torch 2.14 CPU, 4 threads,
-another job sharing the machine), the feature kernels run at 6-7M 7-card
-evaluations/s:
+Measured on the 4-core development container (no GPU), 1000/1000/1000
+buckets:
 
-| Street | Work per class | Measured CPU rate | Classes | CPU time |
+| Street | Classes | Exact features | k-means fit | Assignment |
 |---|---|---|---|---|
-| river | 991 evaluations | 6,900 classes/s | 123,156,254 | 5.0 h |
-| turn (46 exact rivers) | 45,600 | 123 classes/s | 13,960,050 | 31.4 h |
-| flop (128 sampled runouts) | 127,000 | 52 classes/s | 1,286,792 | 6.9 h |
+| flop | 1,286,792 | 21 s | 35 s | 3 s |
+| turn | 13,960,050 | 9 s | 35 s | 31 s |
+| river | 123,156,254 | 8 s | 1 s | 3 s |
 
-Supporting steps on the same CPU: `canonical_unindex` at 1.1M/s (2 minutes
-for the river cache, once), `orbit_sizes` at 0.3M/s, EMD distances at 680M
-point-centre pairs/s. k-means++ plus three Lloyd iterations on 100k points
-with 1,000 centres takes 1.4 s.
-
-**Assumption.** The equity kernel is eager-mode torch: about 50 elementwise
-and gather kernels per evaluation over int64 tensors. It is bound by memory
-bandwidth, not arithmetic. The 4070 Ti has 504 GB/s against roughly 15 GB/s
-effective here, so we take a **35x** speedup, with a plausible range of 20x
-to 60x. That gives about 230M evaluations/s on the GPU.
-
-| Street | 4070 Ti at 35x | range (60x ... 20x) |
-|---|---|---|
-| river | ~9 min | 5-15 min |
-| turn | ~54 min | 31-94 min |
-| flop | ~12 min | 7-21 min |
-| caches, orbit sizes, k-means | ~5 min | 3-10 min |
-| **total, 1000/1000/1000 buckets** | **~1.3 h** | **~45 min - 2.3 h** |
-
-The k-means share is small even on the CPU: fitting on 2M turn classes with
-1,000 centres is about 3 s per Lloyd iteration here, and assigning all 14M is
-about 20 s. A smoke run with `--limit 20000 --device cuda` prints the real
-idx/s per street, which is worth checking before the full build.
-
-Two cheaper options, not implemented:
-
-* Compute the river equity table first and look the turn histograms up from
-  it (46 `canonical_index` lookups per turn class instead of 46 x 990
-  evaluations). This would remove about 70% of the run.
-* `torch.compile` the evaluator.
-
-The exact flop (`runouts: 0`, 1,081 runouts) costs 8.4x the configured
-128-runout flop, about 1.7 h on the GPU.
+The whole build takes 2.5 minutes (1.5 with the 500 buckets of
+`configs/buckets_500.yaml`). The per-hand torch kernels need about 43
+hours for the same features on this CPU (6-7M evaluations/s), and an estimated
+1.3 hours on an RTX 4070 Ti.
 
 ## Tests
 

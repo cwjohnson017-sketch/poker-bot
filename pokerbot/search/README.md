@@ -5,6 +5,11 @@ re-solves the current street at every decision with range-vs-range CFR on
 tensors, using a blueprint for the ranges, for the values at the depth limit
 and for preflop play.
 
+`search:blueprint:<strategy file>` plays through a different agent by default: a
+CPU-only search in the Rust engine, documented in [`ENGINE.md`](ENGINE.md). Set
+`search.backend: torch` to use the one described here. All other blueprints,
+the production bot's included, always use this one.
+
 | Module | Contents |
 |---|---|
 | `combos.py` | canonical order of the 1326 hole combos (`combo_index`, `combo_cards`), card-conflict tables, `blocked_sum` |
@@ -30,6 +35,7 @@ and for preflop play.
 | `solver.py` | `RangeSolver`: DCFR / CFR+, alternating updates, exact best response and exploitability |
 | `gadget.py` | safe resolving gadget, continual-resolving cache |
 | `agent.py` | `SearchAgent`, `make_search_agent` (match runner: `search:<blueprint spec>`) |
+| `engine_agent.py` | `EngineSearchAgent`, the CPU-only search of [`ENGINE.md`](ENGINE.md) |
 | `config.py` | `SearchConfig` loaded from `configs/search_default.yaml` |
 
 ## Decision loop (`SearchAgent`)
@@ -499,7 +505,7 @@ python scripts/play_match.py --a search:blueprint:runs/mccfr_small/strategy.bin 
 python scripts/play_match.py --a search:neural:runs/deepcfr_tiny --b equity
 ```
 
-* `search:blueprint:<strategy file>` -> `TabularBlueprint`
+* `search:blueprint:<strategy file>` with `backend: torch` -> `TabularBlueprint`
   (`pokerbot.blueprint.mccfr.policy.TabularPolicy`). The public history is
   replayed into the training game with the pseudo-harmonic translation
   (`u = 0.5`, cached per history prefix). `policy_combos` buckets all 1,326

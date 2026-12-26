@@ -102,6 +102,7 @@ class BuildConfig:
     canonical_cache: str | None = None  # dir of canonical_<street>.npy (None = unindex on the fly)
     feature_cache: bool = True  # keep features under <out_dir>/features and reuse them
     limit: int | None = None  # only this many (random) indices per street: smoke runs
+    threads: int | None = None  # CPU threads for exact features (None = all cores)
 
     @staticmethod
     def from_dict(d: dict[str, Any]) -> BuildConfig:
@@ -200,12 +201,26 @@ def assign(
     x: torch.Tensor, centres: torch.Tensor, metric: str, chunk: int = 65536
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Nearest centre (lowest index on ties) and its distance, chunked."""
+    if metric == "l2" and x.shape[1] == 1:
+        return _assign_1d(x[:, 0], centres[:, 0])
     labels = torch.empty(x.shape[0], dtype=torch.long, device=x.device)
     dmin = torch.empty(x.shape[0], dtype=x.dtype, device=x.device)
     for s in range(0, x.shape[0], chunk):
         d = _dist(x[s : s + chunk], centres, metric)
         dmin[s : s + chunk], labels[s : s + chunk] = d.min(1)
     return labels, dmin
+
+
+def _assign_1d(x: torch.Tensor, centres: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """:func:`assign` for numbers: a binary search instead of all distances."""
+    c, order = centres.sort(stable=True)
+    # The centres on both sides of each point. Searching for a value finds its
+    # first occurrence, which has the lowest index among equal centres.
+    hi = torch.searchsorted(c, x).clamp_max(c.shape[0] - 1)
+    lo = torch.searchsorted(c, c[(hi - 1).clamp_min(0)])
+    dlo, dhi = (x - c[lo]) ** 2, (x - c[hi]) ** 2
+    left = (dlo < dhi) | ((dlo == dhi) & (order[lo] < order[hi]))
+    return order[torch.where(left, lo, hi)], torch.where(left, dlo, dhi)
 
 
 def _weighted_choice(p: torch.Tensor, generator: torch.Generator | None) -> torch.Tensor:
@@ -372,6 +387,8 @@ def compute_features(
             log(f"# {STREET_NAMES[street]}: reusing cached features in {fdir}")
             arrs = [np.load(paths[k], mmap_mode="r") for k in ("features", "equity", "weights")]
             return arrs[0], arrs[1], arrs[2], old["stats"]
+    if indices is None and meta["runouts"] == 0:
+        return _exact_features(street, bc, meta, paths, meta_path, log)
     if bc.feature_cache:
         fdir.mkdir(parents=True, exist_ok=True)
         meta_path.unlink(missing_ok=True)
@@ -406,7 +423,52 @@ def compute_features(
                 f"| eta {_fmt_time((n - e) / max(rate, 1e-9))}"
             )
             last = now
-    secs = time.time() - t0
+    stats = _feature_stats(street, feats, eqs, wts, time.time() - t0)
+    if bc.feature_cache:
+        for a in (feats, eqs, wts):
+            a.flush()
+        meta_path.write_text(json.dumps({"meta": meta, "complete": True, "stats": stats}))
+    return feats, eqs, wts, stats
+
+
+def _exact_features(
+    street: int,
+    bc: BuildConfig,
+    meta: dict[str, Any],
+    paths: dict[str, Path],
+    meta_path: Path,
+    log: Callable[[str], None],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
+    """Exact features of the whole street from the Rust engine.
+
+    ``poker_engine.equity_features`` ranks all hands of a board together, so
+    a full street takes seconds on the CPU. With ``feature_cache`` they are
+    also written to ``<out_dir>/features``, like those of the torch path: the
+    neural blueprint's strength tables read them there."""
+    import poker_engine as pe
+
+    t0 = time.time()
+    threads = bc.threads or os.cpu_count() or 1
+    feats, eqs, w = pe.equity_features(street, meta["bins"], threads)
+    wts = w.astype(np.uint8)  # at most 24 suit permutations
+    stats = _feature_stats(street, feats, eqs, wts, time.time() - t0)
+    log(
+        f"# {STREET_NAMES[street]}: exact features of {meta['n']:,d} classes in "
+        f"{_fmt_time(stats['seconds'])} on {threads} CPU threads"
+    )
+    if bc.feature_cache:
+        meta_path.parent.mkdir(parents=True, exist_ok=True)
+        meta_path.unlink(missing_ok=True)
+        for name, a in (("features", feats), ("equity", eqs), ("weights", wts)):
+            np.save(paths[name], a)
+        meta_path.write_text(json.dumps({"meta": meta, "complete": True, "stats": stats}))
+    return feats, eqs, wts, stats
+
+
+def _feature_stats(
+    street: int, feats: np.ndarray, eqs: np.ndarray, wts: np.ndarray, secs: float
+) -> dict[str, Any]:
+    n = int(eqs.shape[0])
     w64 = wts.astype(np.float64)
     eq64 = np.asarray(eqs, dtype=np.float64)
     wsum = max(w64.sum(), 1.0)
@@ -425,11 +487,7 @@ def compute_features(
         stats["mean_histogram_weighted"] = [
             float(v) for v in (np.asarray(feats, np.float64) * w64[:, None]).sum(0) / wsum
         ]
-    if bc.feature_cache:
-        for a in (feats, eqs, wts):
-            a.flush()
-        meta_path.write_text(json.dumps({"meta": meta, "complete": True, "stats": stats}))
-    return feats, eqs, wts, stats
+    return stats
 
 
 def build_street(
@@ -448,7 +506,7 @@ def build_street(
     n = size if indices is None else int(indices.shape[0])
     log(f"# {name}: {n:,d} of {size:,d} canonical indices, {sc.buckets} buckets on {dev}")
     cache_dir = bc.resolved_cache_dir()
-    if cache_dir is not None and indices is None:
+    if cache_dir is not None and indices is None and street < 3 and sc.runouts > 0:
         build_canonical_cache(street, cache_dir, log)
 
     feats, eqs, wts, fstats = compute_features(street, sc, bc, indices, log)

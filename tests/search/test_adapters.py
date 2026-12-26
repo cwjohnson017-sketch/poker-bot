@@ -26,6 +26,7 @@ from pokerbot.search.blueprint import make_blueprint, policy_matrix
 from pokerbot.search.combos import NUM_COMBOS, combo_cards, valid_mask
 
 TINY = {
+    "backend": "torch",  # the engine backend is tested in test_engine_agent.py
     "device": "cpu",
     "time_budget": 0.02,
     "min_iterations": 2,
@@ -164,7 +165,7 @@ def test_flop_decision_timing_tabular_blueprint(small_strategy, monkeypatch):
     s.apply(engine.Action.raise_to(250))
     s.apply(engine.Action.check_call())
     seat = s.current_player
-    sc = search_config(device="cpu", fallback_on_error=False, min_iterations=1)
+    sc = search_config(backend="torch", device="cpu", fallback_on_error=False, min_iterations=1)
     agent = make_agent(f"search:blueprint:{small_strategy}", config=sc)
     bp = agent.blueprint
     agent.new_hand(seat, cfg)

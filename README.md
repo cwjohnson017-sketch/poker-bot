@@ -54,6 +54,20 @@ measurements, and the first real run happens on the target machine.
 | `scripts/` | Entry points: `build_buckets.py`, `train_mccfr.py`, `train_deepcfr.py`, `play_match.py`, `run_ladder.py`, `run_lbr.py`, `run_abr.py`, `serve_match.py`, `play_client.py`, `play_web.py`. |
 | `tests/` | CPU pytest suite (about 260 tests). |
 
+## The CPU-only bot
+
+A second bot that needs no GPU: a tabular blueprint from the range solver, and
+real-time search in the Rust engine on top of it. From nothing to playing takes
+a little over an hour on 4 cores. It is separate from the neural bot and shares
+no files with it; the two have not played each other yet. Measurements and
+details: [`pokerbot/search/ENGINE.md`](pokerbot/search/ENGINE.md).
+
+```bash
+python scripts/build_buckets.py --config configs/buckets_500.yaml     # 1.5 minutes
+python scripts/train_mccfr.py --config configs/mccfr_range.yaml       # one hour
+python scripts/play_match.py --a human --b search:blueprint:runs/mccfr_range/strategy.bin --hands 50 --seed 1
+```
+
 ## Training on the RTX 4070 Ti
 
 Run the phases in this order. Each step has a tiny CPU config next to the

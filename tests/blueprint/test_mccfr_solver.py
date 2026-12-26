@@ -7,9 +7,11 @@ import poker_engine as pe
 import pytest
 from mccfr_helpers import TINY_BUCKETS, TINY_HS_SAMPLES, tiny_config
 
+from pokerbot.abstraction.buckets import load_config
 from pokerbot.agents import AlwaysCallAgent, RandomAgent
 from pokerbot.blueprint.mccfr import BlueprintAgent, decode_key, make_key, read_strategy
 from pokerbot.blueprint.mccfr.br import best_response, strategy_from_file, uniform_strategy
+from pokerbot.blueprint.mccfr.policy import TabularPolicy
 from pokerbot.blueprint.mccfr.train import solver_config, train
 from pokerbot.config import REPO_ROOT, load_yaml
 from pokerbot.eval import run_duplicate_match
@@ -153,3 +155,64 @@ def test_configs_build_trainers():
         assert t.iterations == 0
     assert info["cards"]["buckets"] == [169, 1000, 1000, 1000]
     assert len(info["actions"]["streets"][1]) == 6
+
+
+def test_range_config_trains_on_the_tables_its_bucket_config_writes():
+    cfg = load_yaml(REPO_ROOT / "configs" / "mccfr_range.yaml")["mccfr"]
+    buckets = load_config(REPO_ROOT / "configs" / "buckets_500.yaml")
+    assert cfg["solver"] == "range" and cfg["cards"]["buckets"] == [169, 500, 500, 500]
+    for street, sc in buckets.streets.items():
+        assert cfg["cards"]["tables"][street] == f"{buckets.out_dir}/{street}.npy"
+        assert sc.buckets == 500
+    # Nothing of the CPU-only bot may land on the files of the neural one.
+    hunl = load_config(REPO_ROOT / "configs" / "buckets_hunl.yaml")
+    assert buckets.out_dir != hunl.out_dir
+    other = load_yaml(REPO_ROOT / "configs" / "mccfr_hunl.yaml")["mccfr"]
+    assert cfg["output"]["strategy"] != other["output"]["strategy"]
+    assert cfg["checkpoint"]["path"] != other["checkpoint"]["path"]
+
+
+def test_missing_bucket_tables_say_how_to_build_them(tmp_path):
+    cfg = load_yaml(REPO_ROOT / "configs" / "mccfr_range.yaml")
+    cfg["mccfr"]["cards"]["tables"]["flop"] = str(tmp_path / "flop.npy")
+    with pytest.raises(FileNotFoundError, match="build_buckets"):
+        train(cfg, iterations=1)
+
+
+def test_a_strategy_moves_together_with_its_tables(tmp_path):
+    """The tables next to a strategy file win over the paths it was trained with."""
+    train_dir, bundle = tmp_path / "train", tmp_path / "bundle"
+    train_dir.mkdir()
+    bundle.mkdir()
+    rng = np.random.default_rng(0)
+    table = rng.integers(0, 8, pe.canonical_size(1), dtype=np.uint8)
+    np.save(train_dir / "flop.npy", table)
+    cards = {
+        "buckets": TINY_BUCKETS,
+        "hs_samples": TINY_HS_SAMPLES,
+        "tables": [None, str(train_dir / "flop.npy"), None, None],
+    }
+    t = pe.Trainer(tiny_config(cards=cards))
+    t.run(500, 1)
+    t.export_strategy(str(train_dir / "strategy.bin"))
+    hands = [rng.permutation(52)[:5].tolist() for _ in range(50)]
+
+    def flop_buckets(path):
+        """As the engine and as the Python policy see them."""
+        table = TabularPolicy.load(str(path))
+        rows = np.array(hands, dtype=np.uint8)
+        got = [table.strategy.bucket(1, h[:2], h[2:]) for h in hands]
+        assert table.card_abstraction.buckets_batch(1, rows).tolist() == got
+        return got
+
+    want = flop_buckets(train_dir / "strategy.bin")
+    for name in ("flop.npy", "strategy.bin"):
+        (train_dir / name).rename(bundle / name)
+    assert flop_buckets(bundle / "strategy.bin") == want
+    # Other tables at the old place do not matter: rebuilt ones would not fit.
+    np.save(train_dir / "flop.npy", (table + 1) % 8)
+    assert flop_buckets(bundle / "strategy.bin") == want
+    (train_dir / "flop.npy").unlink()
+    (bundle / "flop.npy").unlink()
+    with pytest.raises(ValueError, match="flop.npy not found: put the tables"):
+        pe.BlueprintStrategy(str(bundle / "strategy.bin"))
