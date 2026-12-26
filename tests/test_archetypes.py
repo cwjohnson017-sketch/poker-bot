@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -24,6 +25,7 @@ from pokerbot.agents.archetypes import preflop_percentiles, read_spot
 from pokerbot.agents.base import CHECK_CALL, FOLD, RAISE
 from pokerbot.engine_select import get_engine
 from pokerbot.eval import MaskedState, play_hand
+from pokerbot.eval.stats import win_rate
 from pokerbot.reference import cards_from_str
 from tests.helpers import make_deck
 
@@ -288,3 +290,54 @@ def test_suite_runner_tiny(tmp_path, capsys):
     data = json.loads(adj.read_text())
     chunk = data["archetypes"]["maniac"]["agent"]["chunks"][0]
     assert data["luck_adjust"] and len(chunk["adjusted"]) == 3
+
+
+def test_suite_runner_stops_when_the_verdict_is_clear(tmp_path, capsys, monkeypatch):
+    """Scripted results: the agent beats both archetypes, but wins far less than the
+    reference from the first and as much from the second."""
+    runner = load_runner()
+    played = []
+
+    def fake_match(player, opp, config, deals, seed, engine, **kwargs):
+        played.append((opp.name, player.name, deals))
+        noise = np.random.default_rng(seed).standard_normal(deals) * 300
+        mean = 100 if player.name == "equity" or opp.name == "nit" else 400
+        x = noise + mean
+        rate = win_rate(x, 100, 2, n_boot=10)
+        return SimpleNamespace(samples=x, adjusted=x, adjusted_stats=rate, stats=rate)
+
+    monkeypatch.setattr(runner, "run_duplicate_match", fake_match)
+    out = tmp_path / "suite.json"
+    base = ["--agent", "equity", "--reference", "call", "--archetypes", "maniac,nit"]
+    base += ["--deals", "5000", "--chunk", "500", "--boot", "10", "--out", str(out)]
+    assert runner.main([*base, "--stop-early"]) == 0
+    data = json.loads(out.read_text())
+    first, second = (data["archetypes"][n] for n in ("maniac", "nit"))
+    # looks at 1,000, 1,500, ... deals: both are clear at the first one
+    assert [len(first[r]["chunks"]) for r in ("agent", "reference")] == [2, 2]
+    assert first["verdict"]["passed"] is False and first["verdict"]["deals"] == 1000
+    assert second["verdict"]["passed"] is True and second["verdict"]["deals"] == 1000
+    assert len(played) == 8
+    text = capsys.readouterr().out
+    assert "Gate 1: win, and at most 100 mbb/hand less" in text
+    assert "FAIL after 2,000 of 10,000 hands" in text and "PASS after 2,000" in text
+    # resuming a finished run plays nothing; half a run ends the same way
+    before = json.loads(out.read_text())
+    assert runner.main([*base, "--stop-early", "--resume"]) == 0 and len(played) == 8
+    data["archetypes"]["maniac"]["reference"]["chunks"].pop()
+    del data["archetypes"]["maniac"]["verdict"], data["archetypes"]["nit"]
+    out.write_text(json.dumps(data))
+    assert runner.main([*base, "--stop-early", "--resume"]) == 0
+    again = json.loads(out.read_text())["archetypes"]
+    for name, entry in before["archetypes"].items():
+        assert again[name]["verdict"] == entry["verdict"]
+    # the rule is fixed before the first hand
+    for other in ([], ["--stop-early", "--margin", "50"], ["--stop-early", "--looks", "5"]):
+        with pytest.raises(SystemExit, match="stopping rule"):
+            runner.main([*base, *other, "--resume"])
+    # without --stop-early the whole sample is played and judged once
+    played.clear()
+    full = [*base[:-1], str(tmp_path / "full.json")]
+    assert runner.main(full) == 0 and len(played) == 40
+    v = json.loads((tmp_path / "full.json").read_text())["archetypes"]["maniac"]["verdict"]
+    assert v["deals"] == 5000 and v["z"] == pytest.approx(1.96, abs=1e-3) and not v["passed"]

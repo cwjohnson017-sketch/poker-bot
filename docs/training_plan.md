@@ -28,7 +28,7 @@ Written 2026-12-26 against `main` (46029d4). It builds on [`roadmap.md`](roadmap
 
 | Job | Today (h) | Target (h) | What changes |
 |---|---:|---:|---|
-| 11 scripted opponents, 20,000 hands each | 165 | 60 | Faster flop, stopping on clear failures |
+| 11 scripted opponents, 20,000 hands each | 165 | 55 | Faster flop, early stopping |
 | Exploit test (LBR), 6 setups | 108 | 64 | Faster flop |
 | 100,000-hand reliability run | 75 | 2 | Count the test hands above instead |
 | 200bb nets, first round | 47 | 35 | Better river solves, faster flop |
@@ -37,9 +37,9 @@ Written 2026-12-26 against `main` (46029d4). It builds on [`roadmap.md`](roadmap
 | Slumbot, 20,000 hands | 20 | 13 | Faster flop |
 | GTO Wizard Benchmark, 100,000 hands | 100 | 64 | Faster flop |
 | Large data round, 10M river samples | 110 | 85 | Better river solves |
-| **Total** | **841** | **397** | |
+| **Total** | **841** | **392** | |
 
-The least certain rows are the scripted opponents (I assume early stopping saves a third of the hands), the 200bb round (deeper trees cost more) and the preflop depths (2.5 is untested).
+The least certain rows are the scripted opponents (early stopping saves 40% of the hands if October's averages hold), the 200bb round (deeper trees cost more) and the preflop depths (2.5 is untested).
 
 ## Step 0: Get the PC ready
 
@@ -73,7 +73,7 @@ In order of payoff. Each change must give the same answers as the old code in te
 |---|---|---|
 | 2.1 Flop solver | done | 2.9 s to 0.8 s per iteration on the production tree, without the net |
 | Preflop class values (new) | done | 499 s to 1.8 s per flop solve |
-| 2.2 Fewer GPU-hours for tests | early stopping not started; several tables at once dropped, see 2.2 | |
+| 2.2 Fewer GPU-hours for tests | early stopping done: `run_archetypes.py --stop-early`; counting reliability hands not started; several tables at once dropped, see "Not worth doing" | 108,000 hands instead of 180,000 in simulation |
 | 2.3 River accuracy | done, opt-in: `--tolerance 0.0015 --iterations 1500` | labels within 0.003 to 0.005 of the pot at every stack depth |
 | 2.4 Data size, loading, resuming | done, except reading shards from disk | needs the GPU |
 | 2.5 Preflop from a neighbor | not started | |
@@ -89,8 +89,8 @@ In order of payoff. Each change must give the same answers as the old code in te
 
 ### 2.2 Test with fewer GPU-hours
 
-- **Stop when an opponent has clearly failed.** Use a sequential test whose rule is fixed before the first hand. In October, 4 of the 9 opponents had already failed Gate 1's check against the blueprint after 5,000 of 20,000 hands. Stopping there would have saved a third of all hands.
-- **Stopping early on a pass needs a decision first:** how much less than the blueprint may the bot win from an opponent and still pass? Today's rule passes anything not provably worse, so fewer hands would make it easier to pass.
+- **Stop once the verdict is clear.** The rule is fixed before the first hand, and its checks are strict enough that stopping early makes no more mistakes than playing on. Opponents end early on clear failures and clear passes.
+- **The bot may win at most 100 mbb/hand less than the blueprint.** The old rule, "not significantly less", already drew the line at 90 to 100 against ordinary opponents. At 100, a bot as good as the blueprint passes 98% of the time, and one that is 200 behind passes 2% of the time. At 50, good bots would fail 15% of the time. At 150, bots 200 behind would pass 14% of the time.
 - **Count test hands toward the reliability run** by logging crashes, fallbacks and decision times in every match.
 
 ### 2.3 Solve river spots to an accuracy, not a fixed count

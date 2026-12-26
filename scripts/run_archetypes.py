@@ -9,6 +9,13 @@ each) with ``run_duplicate_match(..., luck_adjust=True)``. With
 bot) plays the same deals with the same seeds, and the table adds the paired
 difference agent - reference per deal, the Gate 1 regression check.
 
+After the full sample every archetype gets Gate 1's verdict: the agent must win, and
+at most ``--margin`` mbb/hand less than the reference. ``--stop-early`` checks up to
+``--looks`` times on the way and goes on to the next archetype once the verdict is
+clear. The intervals are wider at those checks, so stopping early does not make a wrong
+verdict more likely (``pokerbot/eval/sequential.py``). Choose it before the first hand:
+a run cannot be switched to it, or to other settings, half-way.
+
 The table gives the luck-adjusted margin in mbb/hand with a 95% bootstrap CI
 per archetype; ``--out`` writes everything as JSON after every chunk of
 ``--chunk`` deals (per-deal raw and adjusted results, the archetype's measured
@@ -27,6 +34,7 @@ the search agent its config and the blueprint its device)::
     python scripts/run_archetypes.py --config configs/match_search_vn.yaml \\
         --agent search:preflop:runs/preflop/preflop_r15.pt \\
         --reference neural:runs/dcfr4_distilled_v2 \\
+        --search-config configs/search_value_net_fixed.yaml --stop-early \\
         --deals 10000 --chunk 250 --out runs/archetypes/production.json --resume
 """
 
@@ -48,6 +56,7 @@ from pokerbot.agents import SUITE, Hud, make_agent  # noqa: E402
 from pokerbot.config import game_config, load_yaml  # noqa: E402
 from pokerbot.engine_select import get_engine  # noqa: E402
 from pokerbot.eval.match import run_duplicate_match  # noqa: E402
+from pokerbot.eval.sequential import MARGIN, StoppingRule, describe, judge  # noqa: E402
 from pokerbot.eval.stats import win_rate  # noqa: E402
 
 ROLES = ("agent", "reference")
@@ -73,6 +82,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="search YAML replacing agents.search.config (e.g. search_value_net_fixed.yaml)",
     )
     ap.add_argument("--stacks", type=int, default=100, help="stacks in big blinds (no --config)")
+    ap.add_argument(
+        "--stop-early", action="store_true", help="stop an archetype once its verdict is clear"
+    )
+    ap.add_argument("--looks", type=int, default=10, help="checks with --stop-early")
+    ap.add_argument(
+        "--margin",
+        type=float,
+        default=MARGIN,
+        help="mbb/hand the agent may win less than the reference and still pass",
+    )
     ap.add_argument("--out", help="JSON results file")
     ap.add_argument("--resume", action="store_true", help="skip chunks already in --out")
     ap.add_argument("--no-adjust", action="store_true", help="skip the luck adjustment")
@@ -99,6 +118,20 @@ def save(path: str, data: dict) -> None:
 
 def results(chunks: list[dict], key: str) -> np.ndarray:
     return np.concatenate([np.asarray(c[key], dtype=np.float64) for c in chunks])
+
+
+def verdict(data: dict, name: str, chunks: int, rule: StoppingRule, bb: int) -> dict | None:
+    """:func:`~pokerbot.eval.sequential.judge` on the first ``chunks`` chunks of an
+    archetype; ``None`` where the rule does not look, or a role has not played them."""
+    key = "adjusted" if data["luck_adjust"] else "a"
+    played = {}
+    for role in ROLES:
+        if data.get(role):
+            by_k = {c["k"]: c for c in data["archetypes"][name].get(role, {}).get("chunks", [])}
+            if any(k not in by_k for k in range(chunks)):
+                return None
+            played[role] = results([by_k[k] for k in range(chunks)], key)
+    return judge(played["agent"], played.get("reference"), rule, bb, data["chunk"])
 
 
 def summarise(data: dict, bb: int, boot: int) -> dict[str, Any]:
@@ -187,6 +220,7 @@ def main(argv: list[str] | None = None) -> int:
     chunk = args.chunk or args.deals
     n_chunks = -(-args.deals // chunk)
     adjust = not args.no_adjust
+    rule = StoppingRule(args.deals, args.looks if args.stop_early else 1, args.margin)
 
     data: dict[str, Any] = {
         "agent": args.agent,
@@ -198,6 +232,7 @@ def main(argv: list[str] | None = None) -> int:
         "chunk": chunk,
         "seed": args.seed,
         "luck_adjust": adjust,
+        "rule": rule.to_dict() if args.stop_early else None,
         "archetypes": {},
     }
     if args.resume and args.out and Path(args.out).exists():
@@ -205,16 +240,24 @@ def main(argv: list[str] | None = None) -> int:
         for k in ("agent", "reference", "seed", "chunk", "luck_adjust"):
             if old.get(k) != data[k]:
                 raise SystemExit(f"--resume: {k} {old.get(k)!r} in {args.out} != {data[k]!r}")
+        if old.get("rule") != data["rule"]:
+            raise SystemExit(
+                f"--resume: {args.out} was started with the stopping rule {old.get('rule')}, not "
+                f"{data['rule']}. It has to stay what it was before the first hand."
+            )
         data["archetypes"] = old["archetypes"]
 
     specs = {"agent": args.agent, "reference": args.reference}
     players = {role: build_agent(s, params) for role, s in specs.items() if s}
     for i, name in enumerate(names):
         entry = data["archetypes"].setdefault(name, {})
-        for role, player in players.items():
-            done = {c["k"] for c in entry.setdefault(role, {"chunks": []})["chunks"]}
-            for k in range(n_chunks):
-                if k in done:
+        done = {
+            role: {c["k"] for c in entry.setdefault(role, {"chunks": []})["chunks"]}
+            for role in players
+        }
+        for k in range(n_chunks):
+            for role, player in players.items():
+                if k in done[role]:
                     continue
                 deals = min(chunk, args.deals - k * chunk)
                 seed = args.seed + 10_000 * i + k
@@ -248,6 +291,12 @@ def main(argv: list[str] | None = None) -> int:
                 log(f"{name} {role} chunk {k + 1}/{n_chunks}: {stats} ({time.time() - t0:.0f}s)")
                 if args.out:
                     save(args.out, data)
+            v = verdict(data, name, k + 1, rule, config.big_blind)
+            if v is not None:
+                log(f"{name}: {describe(v, rule)}")
+            if v is not None and v["stop"]:
+                entry["verdict"] = {**v, "text": describe(v, rule)}
+                break
     summary = summarise(data, config.big_blind, args.boot)
     data["summary"] = summary
     if args.out:
@@ -255,6 +304,11 @@ def main(argv: list[str] | None = None) -> int:
     print()
     print(f"agent {args.agent}" + (f" | reference {args.reference}" if args.reference else ""))
     print("\n".join(table(summary, data)))
+    verdicts = {n: e["verdict"] for n, e in data["archetypes"].items() if e.get("verdict")}
+    if verdicts:
+        print(f"\nGate 1: win, and at most {args.margin:.0f} mbb/hand less than the reference")
+        for name, v in verdicts.items():
+            print(f"  {name:18s} {v['text']}")
     return 0
 
 

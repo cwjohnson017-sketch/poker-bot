@@ -27,7 +27,7 @@ pass.
 
 | phase | goal | main work | gate, short | rough length |
 |---|---|---|---|---|
-| 1 | 1 | play app; AIVAT with the bot's action terms; archetype opponents; full-game LBR; soak test; safe exploitation layer | beats every archetype, not significantly less than the blueprint does; LBR under +1,000 everywhere; clean soak | 4-6 weeks |
+| 1 | 1 | play app; AIVAT with the bot's action terms; archetype opponents; full-game LBR; soak test; safe exploitation layer | beats every archetype, by at most 100 mbb/hand less than the blueprint does; LBR under +1,000 everywhere; clean soak | 4-6 weeks |
 | 2 | 2 | sessions against the author; the preflop leak; 200bb nets and preflop; Slumbot and GTO Wizard Benchmark clients | the author loses over a fixed AIVAT sample; first outside scores at 200bb | 4-8 weeks |
 | 3 | 3, depths | nets for 10-250bb; preflop tables per depth; push/fold | 20-200bb within 25% of 100bb's exploitability | 3-5 weeks |
 | 4 | 3, six-max | N-player plumbing; a Pluribus-style blueprint; heads-up pots through the existing search; three-way search | search beats blueprint-only tables; archetype tables and people lose | 3-5 months |
@@ -376,9 +376,13 @@ its items hold. Win rates are for the bot, with 95% CIs, unless stated.
 player loses money (3.5), so this gate asks for clear wins against stand-ins
 for that player, no gross hole, and a bot that runs cleanly.
 
-1. **Archetypes:** beats each one over 20,000 duplicate hands with the CI above
-   zero, and not by significantly less than the blueprint does against the same
-   archetype (a regression check). The blueprint's margins come partly from its
+1. **Archetypes:** beats each one over up to 20,000 duplicate hands with the CI
+   above zero, and by at most 100 mbb/hand less than the blueprint does against
+   the same archetype (a regression check). Until 2026-12-26 this read "not
+   significantly less", which drew the line at 90-100 against ordinary archetypes
+   and at up to 280 against the wild ones, by sample noise alone. Why 100, and how
+   a run may stop early: `pokerbot/eval/sequential.py`.
+   The blueprint's margins come partly from its
    own leaks, so this takes the exploitation layer (1.6). The layer counts only
    if item 2 holds with it on and its margins against `regular` and
    `population` do not drop.

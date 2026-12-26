@@ -4,6 +4,7 @@ Everything that says whether a bot got better lives here (DESIGN.md 5.7).
 
 | Tool | Module / entry point | Answers |
 |---|---|---|
+| Early stopping | `sequential.py`, `run_archetypes.py --stop-early` | Is the verdict clear before the last hand? |
 | Match runner | `match.py`, `scripts/play_match.py` | How does A do against B? (plain or duplicate, mbb/h ± CI) |
 | Checkpoint ladder | `ladder.py`, `scripts/run_ladder.py` | Is each checkpoint better than the previous ones and the anchors? |
 | Local best response | `lbr.py`, `scripts/run_lbr.py` | Does the policy have gross holes? (cheap exploitability lower bound) |
@@ -387,6 +388,7 @@ python scripts/run_archetypes.py --agent neural:runs/dcfr4_distilled_v2,device=c
     --deals 3000 --chunk 500 --threads 2 --out runs/archetypes/blueprint_cpu.json
 python scripts/run_archetypes.py --config configs/match_search_vn.yaml \
     --agent search:preflop:runs/preflop/preflop_r15.pt --reference neural:runs/dcfr4_distilled_v2 \
+    --search-config configs/search_value_net_fixed.yaml --stop-early \
     --deals 10000 --chunk 250 --out runs/archetypes/production.json --resume
 ```
 
@@ -397,6 +399,26 @@ the table adds the paired difference per deal (Gate 1's regression check).
 the checkout that holds `runs/` and `data/` (relative blueprint paths). On a
 busy machine pass `--threads 2`: with torch's default thread count a CPU
 blueprint match ran 10-25x slower when other jobs held the cores.
+
+**The verdict and early stopping** (`sequential.py`). Gate 1 asks the agent to win, and to
+win at most `--margin` (100 mbb/hand) less than the reference. Every archetype gets that
+verdict after its last deal. With `--stop-early` it is also checked up to ten times on the
+way, from 1,000 deals on, and the archetype ends once the verdict is clear:
+
+* **FAIL** as soon as the agent is shown to lose, or to win over 100 less than the reference;
+* **PASS** as soon as it is shown to win and to stay within 100;
+* still open after all the deals: it must have been shown to win, and the best estimate of
+  the difference decides the rest ("a close call").
+
+The intervals at the checks are wider than 95% ones, so that all checks together are wrong
+5% of the time. Looking at a plain 95% interval ten times is wrong 20% of the time. Both
+hold on real results of these archetypes, which are far from normally distributed. If
+October 2026's averages are the truth, the nine archetypes measured then take 108,000
+hands instead of 180,000.
+
+Use `--stop-early` from the first hand. Results that were already looked at, October's
+included, cannot be continued under it: start a new `--out`. `cloud/aws/fleet.py` splits
+an archetype into independent blocks and does not stop early.
 
 **Blueprint `dcfr4_distilled_v2` (CPU), 2026-10-21:** 3,000 duplicate deals
 (6,000 hands) per archetype, 100bb, luck-adjusted mbb/hand with 95% CI. 47 min
@@ -419,8 +441,8 @@ on a shared machine.
 The blueprint beats 8 of 11 with the CI above zero. It does not clearly
 beat `population` or `min_raiser`, and it is even with `loose_passive` (raw
 -310 [-631, +4]): limped pots and passive calling are the weak spots to watch.
-For Gate 1 the production bot must beat each one over 20,000 hands and not
-by significantly less than the blueprint.
+For Gate 1 the production bot must beat each one, and by at most 100 mbb/hand
+less than the blueprint does.
 
 The bot makes 0.84 preflop, 0.48 flop, 0.29 turn and 0.19 river decisions per
 hand on average over these archetypes (from 0.23 / 0.10 / 0.06 postflop
