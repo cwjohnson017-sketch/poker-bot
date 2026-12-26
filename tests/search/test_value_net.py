@@ -27,6 +27,9 @@ from pokerbot.search.value_net import (
     zero_sum,
 )
 from pokerbot.search.value_train import (
+    SHARD_DTYPES,
+    BatchFeed,
+    ValueData,
     ValueTrainConfig,
     checkdown_samples,
     load_shards,
@@ -348,3 +351,74 @@ def test_shards_and_cli(tmp_path):
     assert pred.net.cfg.residual_head and pred.buckets == 32
     ev = pred.predict(held["boards"][:4], held["ranges"][:4], held["c"][:4], held["stack"][:4])
     assert bool(torch.isfinite(ev).all())
+
+
+def _samples(n: int = 96):
+    return checkdown_samples(n, seed=3)
+
+
+def test_loading_shards_fills_one_copy_in_order(tmp_path):
+    data = _samples(50)
+    for k, (lo, hi) in enumerate(((0, 7), (7, 30), (30, 50))):
+        save_shard(tmp_path / f"shard_{k:05d}.pt", {key: v[lo:hi] for key, v in data.items()})
+    got = load_shards(tmp_path)
+    for k, dt in SHARD_DTYPES.items():
+        assert got[k].dtype == dt and torch.equal(got[k], data[k].to(dt)), k
+
+
+def test_batches_gathered_ahead_are_the_same_batches():
+    ds = ValueData(_samples())
+
+    def draws():
+        g = torch.Generator().manual_seed(5)
+        return lambda: torch.randint(0, len(ds), (16,), generator=g)
+
+    now, ahead = BatchFeed(ds, draws()), BatchFeed(ds, draws(), ahead=3)
+    for _ in range(12):
+        a, b = (ds.finish(f.next(), 32, torch.device("cpu")) for f in (now, ahead))
+        assert a.keys() == b.keys() and all(torch.equal(a[k], b[k]) for k in a)
+    ahead.close()
+    assert not ahead._thread.is_alive()
+
+    def broken():
+        raise RuntimeError("no more samples")
+
+    feed = BatchFeed(ds, broken, ahead=2)
+    with pytest.raises(RuntimeError, match="no more samples"):
+        feed.next()
+    feed.close()
+
+
+def test_resumed_training_ends_in_the_same_net(tmp_path):
+    """Stopped after 7 of 12 steps and resumed: bit for bit the uninterrupted run."""
+    net_cfg = ValueNetConfig(buckets=16, width=32, layers=1, dropout=0.1)
+    base = dict(steps=12, batch=16, warmup=2, eval_every=100, save_minutes=1e-9)
+
+    def train(out, log=None, **kw):
+        cfg = ValueTrainConfig(**base, **kw)
+        return train_value_net(None, out, net_cfg, cfg, device="cpu", log=log, raw=_samples())
+
+    whole, rep = train(tmp_path / "whole.pt")
+    assert not (tmp_path / "whole.state.pt").exists()  # deleted when done
+
+    class Stopped(Exception):
+        pass
+
+    def stop(_msg):
+        if "step 7" in _msg:
+            raise Stopped
+
+    out = tmp_path / "part.pt"
+    base["eval_every"] = 7  # logs, so stops, at step 7: the last saved state is step 6's
+    with pytest.raises(Stopped):
+        train(out, stop)
+    base["eval_every"] = 100
+    assert (tmp_path / "part.state.pt").exists() and not out.exists()
+    with pytest.raises(ValueError, match="cannot resume.*lr"):
+        train(out, resume=True, lr=0.5)
+    part, rep2 = train(out, resume=True)
+    assert out.exists() and not (tmp_path / "part.state.pt").exists()
+    for (k, a), b in zip(whole.state_dict().items(), part.state_dict().values(), strict=True):
+        assert torch.equal(a, b), k
+    assert rep["overall"] == rep2["overall"]
+    assert rep["history"][-1]["loss"] == rep2["history"][-1]["loss"]

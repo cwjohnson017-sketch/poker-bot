@@ -32,8 +32,10 @@ from __future__ import annotations
 import json
 import math
 import os
+import queue
+import threading
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
@@ -116,8 +118,27 @@ def load_shards(paths: str | Path | Iterable[str | Path]) -> dict[str, torch.Ten
     files = shard_files(paths)
     if not files:
         raise FileNotFoundError(f"no shard_*.pt files in {paths}")
-    parts = [torch.load(f, map_location="cpu", weights_only=True) for f in files]
-    return {k: torch.cat([p[k].to(dt) for p in parts]) for k, dt in SHARD_DTYPES.items()}
+    # sizes first (mapped, so only the headers are read), then one shard at a time into
+    # its place: concatenating a list of shards would hold every sample twice
+    sizes = [
+        int(torch.load(f, map_location="cpu", weights_only=True, mmap=True)["c"].shape[0])
+        for f in files
+    ]
+    out: dict[str, torch.Tensor] = {}
+    lo = 0
+    for f, n in zip(files, sizes, strict=True):
+        part = torch.load(f, map_location="cpu", weights_only=True)
+        if not out:
+            out = {
+                k: torch.empty((sum(sizes), *part[k].shape[1:]), dtype=dt)
+                for k, dt in SHARD_DTYPES.items()
+            }
+        for k in SHARD_DTYPES:
+            if part[k].shape[1:] != out[k].shape[1:]:
+                raise ValueError(f"{f}: {k} has rows of shape {tuple(part[k].shape[1:])}")
+            out[k][lo : lo + n] = part[k]
+        lo += n
+    return out
 
 
 # --------------------------------------------------------------------------- synthetic data
@@ -206,6 +227,12 @@ class ValueTrainConfig:
     # relative sampling weights per source, e.g. "3:4" draws on-policy samples (source 3)
     # four times as often as the others (weight 1); "" samples uniformly
     source_weights: str = ""
+    # samples in host memory: a thread gathers this many batches ahead into pinned memory,
+    # so the GPU does not wait for them (0 = gather in the training loop)
+    prefetch: int = 4
+    # write <out>.state.pt this often; ``resume`` continues from it as if never stopped
+    save_minutes: float = 10.0
+    resume: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -247,34 +274,95 @@ class ValueData:
             cdev = torch.device(cache_device) if cache_device is not None else dev
             cache = BoardFeatureCache(cdev, max_boards=None, tables=False)
         self.cache = cache
-        self.board_id = self.cache.ids(data["boards"][sel])
-        self.ranges = data["ranges"][sel].to(dev, torch.float16)
-        self.targets = data["targets"][sel].to(dev, torch.float16)
-        self.c = data["c"][sel].to(dev).long()
-        self.stack = data["stack"][sel].to(dev).long()
-        self.exploit = data["exploit"][sel].float()
-        self.source = data["source"][sel].long()
+
+        def kept(k: str) -> torch.Tensor:  # no copy of a big array that stays whole
+            return data[k][sel] if self.dropped else data[k]
+
+        self.board_id = self.cache.ids(kept("boards"))
+        self.ranges = kept("ranges").to(dev, torch.float16)
+        self.targets = kept("targets").to(dev, torch.float16)
+        self.c = kept("c").to(dev).long()
+        self.stack = kept("stack").to(dev).long()
+        self.exploit = kept("exploit").float()
+        self.source = kept("source").long()
 
     def __len__(self) -> int:
         return int(self.c.shape[0])
 
+    def rows(self, idx: torch.Tensor, pin: bool = False) -> dict:
+        """The stored rows ``idx``, still on the samples' device (``pin``: in pinned
+        host memory). Safe to call from another thread than :meth:`finish`."""
+        idx = idx.to(self.device)
+        out = {"idx": idx}
+        for k in ("ranges", "targets", "c", "stack"):
+            x = getattr(self, k)
+            if pin:
+                y = torch.empty((len(idx), *x.shape[1:]), dtype=x.dtype, pin_memory=True)
+                out[k] = torch.index_select(x, 0, idx, out=y)
+            else:
+                out[k] = x[idx]
+        return out
+
     def batch(self, idx: torch.Tensor, buckets: int, device: torch.device) -> dict:
         """Model inputs, targets, opponent masses and the loss mask of rows ``idx``."""
-        idx = idx.to(self.device)
-        f = self.cache.features(self.board_id[idx.to(self.board_id.device)], buckets)
-        b = {
-            "ranges": self.ranges[idx],
-            "targets": self.targets[idx],
-            "c": self.c[idx],
-            "stack": self.stack[idx],
-            **f,
-        }
+        return self.finish(self.rows(idx), buckets, device)
+
+    def finish(self, rows: dict, buckets: int, device: torch.device) -> dict:
+        """:meth:`batch` from the output of :meth:`rows`."""
+        b = dict(rows)
+        idx = b.pop("idx")
+        b.update(self.cache.features(self.board_id[idx.to(self.board_id.device)], buckets))
         b = {k: v.to(device, non_blocking=True) for k, v in b.items()}
         b["ranges"] = normalise_ranges(b["ranges"], b["valid"])
         b["targets"] = b["targets"].float()
         b["m"] = opponent_mass(b["ranges"], b["valid"])
         b["mask"] = b["valid"][:, None, :] & (b["m"] > MASS_EPS)
         return b
+
+
+class BatchFeed:
+    """The rows of consecutive training batches, in the order of ``indices()`` calls.
+    With ``ahead`` > 0 a thread gathers up to that many batches in advance
+    (``pin``: into pinned memory). An error in the thread is raised by :meth:`next`."""
+
+    def __init__(
+        self, ds: ValueData, indices: Callable[[], torch.Tensor], ahead: int = 0, pin: bool = False
+    ) -> None:
+        self._make = lambda: ds.rows(indices(), pin)
+        self._stop = threading.Event()
+        self._queue: queue.Queue | None = None
+        if ahead > 0:
+            self._queue = queue.Queue(maxsize=ahead)
+            self._thread = threading.Thread(target=self._run, name="batch-feed", daemon=True)
+            self._thread.start()
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                item: Any = self._make()
+            except BaseException as e:  # handed to the training loop
+                item = e
+            while not self._stop.is_set():
+                try:
+                    self._queue.put(item, timeout=0.2)
+                    break
+                except queue.Full:
+                    continue
+            if isinstance(item, BaseException):
+                return
+
+    def next(self) -> dict:
+        if self._queue is None:
+            return self._make()
+        item = self._queue.get()
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._queue is not None:
+            self._thread.join()
 
 
 def split_holdout(
@@ -477,6 +565,10 @@ def format_report(rep: dict[str, Any]) -> str:
 # --------------------------------------------------------------------------- training
 
 
+# settings that do not change what is trained: a resumed run may use others
+_RUN_ONLY = ("prefetch", "save_minutes", "resume", "data_device", "eval_every", "eval_samples")
+
+
 def _data_device(spec: str, device: torch.device, n: int) -> torch.device:
     if spec != "auto":
         return torch.device(spec)
@@ -503,6 +595,9 @@ def train_value_net(
     """Train on the shards of ``data`` (or the loaded dict ``raw``); evaluate on
     ``heldout`` when given, else on a seeded held-out split. Writes ``out`` (the
     checkpoint) and ``out.with_suffix('.json')`` (the report) when ``out`` is set.
+    With ``cfg.save_minutes`` the training state goes to ``out.with_suffix(".state.pt")``
+    now and then; ``cfg.resume`` continues from it (same data and settings), and the
+    file is deleted when the training is done.
     ``cache_factory(device)`` makes the board-feature cache of each dataset
     (default: river :class:`~.value_net.BoardFeatureCache`); ``meta`` is merged
     into the checkpoint's meta (e.g. ``kind: turn_end``) and set as ``net.meta``."""
@@ -511,8 +606,14 @@ def train_value_net(
     log = log or (lambda *_a, **_k: None)
     dev = torch.device(device)
     t0 = time.time()
+    state_path = Path(out).with_suffix(".state.pt") if out is not None else None
+    state = None
+    if cfg.resume and state_path is not None and state_path.exists():
+        state = torch.load(state_path, map_location="cpu", weights_only=True)
     raw = raw if raw is not None else load_shards(data)
     ddev = _data_device(cfg.data_device, dev, int(raw["c"].shape[0]))
+    if state is not None:  # where the samples were: the draws come from that device's generator
+        ddev = dev if state["data_device"] == dev.type else torch.device("cpu")
 
     def make_cache() -> Any:  # board features on the compute device
         return cache_factory(dev) if cache_factory is not None else None
@@ -556,43 +657,99 @@ def train_value_net(
         log(f"# sampling shares by source: {', '.join(f'{k} {v:.3f}' for k, v in share.items())}")
     every = cfg.eval_every or max(1, cfg.steps // 10)
     va_log = va[: cfg.eval_samples]
-    history: list[dict[str, float]] = []
-    ema = None
-    t1 = time.time()
-    for step in range(cfg.steps):
-        frac = step / max(1, cfg.steps - 1)
-        lr = cfg.lr_final + 0.5 * (cfg.lr - cfg.lr_final) * (1 + math.cos(math.pi * frac))
-        if cfg.warmup > 0 and step < cfg.warmup:
-            lr *= (step + 1) / cfg.warmup
-        for pg in opt.param_groups:
-            pg["lr"] = lr
+
+    def draw() -> torch.Tensor:
+        """The next batch's sample indices."""
         if cdf is None:
             pick = torch.randint(0, len(tr_dev), (cfg.batch,), generator=g, device=ddev)
         else:
             u = torch.rand(cfg.batch, generator=g, device=ddev, dtype=torch.float64)
             pick = torch.searchsorted(cdf, u).clamp_(max=len(tr_dev) - 1)
-        idx = tr_dev[pick]
-        b = ds.batch(idx, net_cfg.buckets, dev)
-        loss = value_loss(_forward(net, b, amp), b, cfg.loss, cfg.huber_delta)
-        opt.zero_grad(set_to_none=True)
-        loss.backward()
-        if cfg.grad_clip > 0:
-            torch.nn.utils.clip_grad_norm_(net.parameters(), cfg.grad_clip)
-        opt.step()
-        lv = float(loss.detach())
-        ema = lv if ema is None else 0.98 * ema + 0.02 * lv
-        if (step + 1) % every == 0 or step + 1 == cfg.steps:
-            st = sample_stats(net, val_ds, va_log, dev, amp, cfg.eval_chunk)
-            s = summarize(st)
-            rec = {"step": step + 1, "loss": ema, "mae": s.get("mae"), "wmae": s.get("wmae")}
-            history.append(rec)
-            log(
-                f"# step {step + 1}: loss {ema:.5f}, held-out MAE {s.get('mae', 0):.4f} "
-                f"(zero {s.get('zero', {}).get('mae', 0):.4f}, oracle "
-                f"{s.get('oracle', {}).get('mae', 0):.4f}), wMAE {s.get('wmae', 0):.4f}, "
-                f"lr {lr:.2e}, {time.time() - t1:.0f}s"
-            )
-    train_time = time.time() - t1
+        return tr_dev[pick]
+
+    history: list[dict[str, float]] = []
+    ema = torch.full((), math.nan, dtype=torch.float64, device=dev)  # of the loss
+    # what a saved state must agree with to be continued
+    same_run = {k: v for k, v in cfg.to_dict().items() if k not in _RUN_ONLY}
+    same_run.update(net=net_cfg.to_dict(), samples=len(tr))
+    first, before = 0, 0.0  # steps and seconds of earlier runs
+    if state is not None:
+        if state["run"] != same_run:
+            bad = sorted(k for k in same_run if state["run"].get(k) != same_run[k])
+            raise ValueError(f"cannot resume {state_path}: different {', '.join(bad)}")
+        net.load_state_dict(state["model"])
+        opt.load_state_dict(state["opt"])
+        first, before, history = state["step"], state["seconds"], state["history"]
+        ema.fill_(state["ema"])
+        torch.set_rng_state(state["rng"])
+        if dev.type == "cuda":
+            torch.cuda.set_rng_state(state["cuda_rng"], dev)
+        del state
+        for _ in range(first):  # the batches already trained on
+            draw()
+        log(f"# resumed {state_path} at step {first}")
+
+    def save_state(step: int) -> None:
+        st = {
+            "run": same_run,
+            "data_device": ddev.type,
+            "step": step,
+            "seconds": before + time.time() - t1,
+            "history": history,
+            "ema": float(ema),
+            "model": net.state_dict(),
+            "opt": opt.state_dict(),
+            "rng": torch.get_rng_state(),
+        }
+        if dev.type == "cuda":
+            st["cuda_rng"] = torch.cuda.get_rng_state(dev)
+        tmp = state_path.with_name(state_path.name + ".tmp")
+        torch.save(st, tmp)
+        os.replace(tmp, state_path)
+
+    on_host = ddev.type == "cpu" and dev.type == "cuda"
+    feed = BatchFeed(ds, draw, cfg.prefetch if on_host else 0, pin=on_host)
+    t1 = saved = time.time()
+    try:
+        for step in range(first, cfg.steps):
+            frac = step / max(1, cfg.steps - 1)
+            lr = cfg.lr_final + 0.5 * (cfg.lr - cfg.lr_final) * (1 + math.cos(math.pi * frac))
+            if cfg.warmup > 0 and step < cfg.warmup:
+                lr *= (step + 1) / cfg.warmup
+            for pg in opt.param_groups:
+                pg["lr"] = lr
+            b = ds.finish(feed.next(), net_cfg.buckets, dev)
+            loss = value_loss(_forward(net, b, amp), b, cfg.loss, cfg.huber_delta)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            if cfg.grad_clip > 0:
+                torch.nn.utils.clip_grad_norm_(net.parameters(), cfg.grad_clip)
+            opt.step()
+            lv = loss.detach().double()  # stays on the device: reading it would wait for the step
+            ema = torch.where(ema.isnan(), lv, 0.98 * ema + 0.02 * lv)
+            if (step + 1) % every == 0 or step + 1 == cfg.steps:
+                st = sample_stats(net, val_ds, va_log, dev, amp, cfg.eval_chunk)
+                s = summarize(st)
+                rec = {
+                    "step": step + 1,
+                    "loss": float(ema),
+                    "mae": s.get("mae"),
+                    "wmae": s.get("wmae"),
+                }
+                history.append(rec)
+                log(
+                    f"# step {step + 1}: loss {ema:.5f}, held-out MAE {s.get('mae', 0):.4f} "
+                    f"(zero {s.get('zero', {}).get('mae', 0):.4f}, oracle "
+                    f"{s.get('oracle', {}).get('mae', 0):.4f}), wMAE {s.get('wmae', 0):.4f}, "
+                    f"lr {lr:.2e}, {before + time.time() - t1:.0f}s"
+                )
+            due = cfg.save_minutes > 0 and time.time() - saved > 60 * cfg.save_minutes
+            if due and state_path is not None and step + 1 < cfg.steps:
+                save_state(step + 1)
+                saved = time.time()
+    finally:
+        feed.close()
+    train_time = before + time.time() - t1
     st = sample_stats(net, val_ds, va, dev, amp, cfg.eval_chunk)
     rep = heldout_report(st, val_ds.c[va.to(val_ds.device)], val_ds.source[va])
     rep.update(
@@ -617,4 +774,5 @@ def train_value_net(
         save_value_net(out, net, ck_meta)
         out.with_suffix(".json").write_text(json.dumps(rep, indent=1))
         log(f"# wrote {out} and {out.with_suffix('.json')}")
+        state_path.unlink(missing_ok=True)
     return net.eval(), rep
