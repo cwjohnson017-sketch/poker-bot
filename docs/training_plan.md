@@ -4,7 +4,7 @@ Written 2026-12-26 against `main` (46029d4). It builds on [`roadmap.md`](roadmap
 
 ## Bottom line
 
-- **The remaining heads-up work is about 840 GPU-hours at today's speed.** The speed work below should bring that to about 375. At 10 hours a night that is 12 weeks down to 5 or 6.
+- **The remaining heads-up work is about 840 GPU-hours at today's speed.** The speed work below should bring that to about 400. At 10 hours a night that is 12 weeks down to 6.
 - **Most of that time is testing the bot, not training it.** Net training is only 3 to 4 hours per round. Test matches are the biggest cost, and they spend 72% of their time on flop decisions.
 - **So the first job is a faster flop solver.** It speeds up test matches, preflop training and the bot's own play at once.
 - **Then train for 200bb stacks.** Both public bot benchmarks play only 200bb, and every net so far has only seen 100bb.
@@ -28,7 +28,7 @@ Written 2026-12-26 against `main` (46029d4). It builds on [`roadmap.md`](roadmap
 
 | Job | Today (h) | Target (h) | What changes |
 |---|---:|---:|---|
-| 11 scripted opponents, 20,000 hands each | 165 | 36 | Faster flop, batched tables, early stopping |
+| 11 scripted opponents, 20,000 hands each | 165 | 60 | Faster flop, stopping on clear failures |
 | Exploit test (LBR), 6 setups | 108 | 64 | Faster flop |
 | 100,000-hand reliability run | 75 | 2 | Count the test hands above instead |
 | 200bb nets, first round | 47 | 35 | Better river solves, faster flop |
@@ -37,9 +37,9 @@ Written 2026-12-26 against `main` (46029d4). It builds on [`roadmap.md`](roadmap
 | Slumbot, 20,000 hands | 20 | 13 | Faster flop |
 | GTO Wizard Benchmark, 100,000 hands | 100 | 64 | Faster flop |
 | Large data round, 10M river samples | 110 | 85 | Better river solves |
-| **Total** | **841** | **373** | |
+| **Total** | **841** | **397** | |
 
-The least certain rows are the scripted opponents (I assume early stopping halves the hands), the 200bb round (deeper trees cost more) and the preflop depths (2.5 is untested).
+The least certain rows are the scripted opponents (I assume early stopping saves a third of the hands), the 200bb round (deeper trees cost more) and the preflop depths (2.5 is untested).
 
 ## Step 0: Get the PC ready
 
@@ -61,7 +61,7 @@ python scripts/match_two_bots.py              # the full match; rerun to continu
 ```
 
 - **GPU bot wins, or it is too close to call:** continue as below. It is the bot that gains from GPU training.
-- **CPU bot clearly wins:** stop and find out why before spending 375 hours on the other one.
+- **CPU bot clearly wins:** stop and find out why before spending 400 hours on the other one.
 
 ## Step 2: Speed work
 
@@ -73,7 +73,7 @@ In order of payoff. Each change must give the same answers as the old code in te
 |---|---|---|
 | 2.1 Flop solver | done | 2.9 s to 0.8 s per iteration on the production tree, without the net |
 | Preflop class values (new) | done | 499 s to 1.8 s per flop solve |
-| 2.2 Fewer GPU-hours for tests | not started | |
+| 2.2 Fewer GPU-hours for tests | early stopping not started; several tables at once dropped, see 2.2 | |
 | 2.3 River accuracy | done, opt-in: `--tolerance 0.0015 --iterations 1500` | labels within 0.003 to 0.005 of the pot at every stack depth |
 | 2.4 Data size, loading, resuming | done, except reading shards from disk | needs the GPU |
 | 2.5 Preflop from a neighbor | not started | |
@@ -89,8 +89,8 @@ In order of payoff. Each change must give the same answers as the old code in te
 
 ### 2.2 Test with fewer GPU-hours
 
-- **Play several tables at once,** solving their turn and river spots together. Those are 28% of match time, and the trees are too small to fill the GPU alone. Together with 2.1, matches should run about 2.3x faster.
-- **Stop early when the answer is clear.** Use a sequential test whose rule is fixed before the first hand. Some opponents were already decided at 5,000 of 20,000 hands.
+- **Stop when an opponent has clearly failed.** Use a sequential test whose rule is fixed before the first hand. In October, 4 of the 9 opponents had already failed Gate 1's check against the blueprint after 5,000 of 20,000 hands. Stopping there would have saved a third of all hands.
+- **Stopping early on a pass needs a decision first:** how much less than the blueprint may the bot win from an opponent and still pass? Today's rule passes anything not provably worse, so fewer hands would make it easier to pass.
 - **Count test hands toward the reliability run** by logging crashes, fallbacks and decision times in every match.
 
 ### 2.3 Solve river spots to an accuracy, not a fixed count
@@ -128,7 +128,12 @@ Today's solve runs 16 rounds from a weak starting point. Starting the 80bb table
 - **Another Deep CFR blueprint.** It takes about 20 hours, and the last one did not beat the one before it.
 - **Fewer iterations everywhere.** Halving them roughly doubles the label error.
 - **The newest published solver schedule (HS-DCFR).** On 16 river spots it matched the simple floor in 2.3 at 150 iterations and was worse at 100.
-- **Several GPU programs at once on Windows.** They take turns on the card instead of sharing it. Batch inside one program.
+- **Several GPU programs at once on Windows.** They take turns on the card instead of sharing it.
+- **Several tables at once in one program.** This plan first expected 4x on turn and river solves. The timings in `value_net_eval.md` say otherwise:
+  - The net costs about 1 ms per 1,000 rows on the 4070 Ti, whether a call has 1,440 rows or 68,000. Bigger batches do not make it cheaper.
+  - It takes about 5.4 of the 6.3 ms of a turn iteration, so turn solves would gain 1.2x at best. Flop solves already fill the GPU.
+  - River solves would gain about 4x, but they are 6% of match time (11% once the flop is faster).
+  - In all, matches would run 1.1 to 1.15x faster. Stopping river solves once they are accurate enough saves about half of that with far less code.
 
 ## Step 3: Finish the 100bb tests
 
@@ -169,12 +174,12 @@ Six-player tables stay in the roadmap after this. Their training runs on the CPU
 - **Put CPU work alongside.** Blueprints and scripted-opponent baselines can run while the GPU trains.
 - **Pause for games or play sessions.** Every job must stop cleanly and resume. The exploit test cannot yet, so keep its blocks short.
 - **Watch video memory.** Two past slowdowns came from filling the 12 GB. Have the queue log memory and speed, and stop if speed halves.
-- **Power:** the PC should draw about 0.4 kW while training. At $0.17/kWh, 375 hours is about $26.
+- **Power:** the PC should draw about 0.4 kW while training. At $0.17/kWh, 400 hours is about $27.
 - **Let Claude run it.** Start Claude Code in the `poker-bot` folder on the PC with Remote Control on. You can then follow and steer from your phone.
 
 ## Decisions for you
 
-1. **How many hours a night can the PC run?** At 10 hours, 375 GPU-hours is about 5.5 weeks. At 20 hours it is under 3.
+1. **How many hours a night can the PC run?** At 10 hours, 400 GPU-hours is about 6 weeks. At 20 hours it is under 3.
 2. **Is AWS off the table?** This plan assumes so. It would shorten the test runs, at about $0.50 per GPU-hour.
 
 ## How the numbers were made
